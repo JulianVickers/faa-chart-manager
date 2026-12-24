@@ -19,6 +19,8 @@ Keyboard-first (laptop beside the sim, one hand on the yoke):
   Shift+J / Shift+K move current section down / up ([ ] too)
   drag section head rearrange sections into flight order
   0                 reset section order to command order
+  x                 tuck current item out of the flight flow
+  Shift+X           untuck all items in the current section
   + / -             zoom (browser PDF viewer zoom)
   f                 fullscreen
   ?                 help
@@ -177,6 +179,16 @@ PAGE = """<!DOCTYPE html>
                 padding:.7em .8em; min-height:52px; font-size:1.02em; }
   #rail .item.active { background:#2a9d8f; color:#06231f; font-weight:700;
                        border-color:#2a9d8f; }
+  #rail .row { display:flex; gap:.3em; align-items:stretch; }
+  #rail .row .item { flex:1; min-width:0; }
+  #rail .tuckbtn { width:52px; min-height:52px; margin:.25em 0; padding:0;
+                   font-size:1.15em; color:#aeb9c9; flex:none; }
+  #rail .drawer { width:100%; margin:.35em 0 .25em; min-height:48px;
+                  text-align:left; color:#aeb9c9; border-style:dashed;
+                  font-size:.95em; }
+  #rail .tucked .item { opacity:.55; font-size:.95em; }
+  #rail .untuckall { width:100%; margin:.25em 0; min-height:44px;
+                     color:#ffd166; font-size:.95em; }
   #stage { flex:1; position:relative; background:#05070a; }
   #stage iframe { width:100%; height:100%; border:0; }
   #wm { position:absolute; inset:0; display:none; place-items:center;
@@ -216,6 +228,9 @@ PAGE = """<!DOCTYPE html>
 <tr><td><b>drag &#9776;</b></td><td>drag a section header to rearrange
 sections into flight order</td></tr>
 <tr><td><b>0</b></td><td>reset section order to command order</td></tr>
+<tr><td><b>x</b></td><td>tuck current item out of the flight flow
+(skipped by j/k and Prev/Next; still in the section's tucked drawer)</td></tr>
+<tr><td><b>Shift+X</b></td><td>untuck all items in the current section</td></tr>
 <tr><td><b>+ / -</b></td><td>zoom</td></tr>
 <tr><td><b>f</b></td><td>fullscreen</td></tr>
 <tr><td><b>?</b></td><td>this help</td></tr></table>
@@ -227,6 +242,10 @@ sections into flight order</td></tr>
 </div></div>
 <script>
 let packet=null, flat=[], cur=0, zoom=100, order=[], storeKey=null;
+// Tucked items: server page indices folded out of the flight flow.
+// They stay loaded and viewable (per-section drawer), but j/k and
+// Prev/Next skip them. Nothing is removed — tucking is reversible.
+let tucked=new Set(), expanded=new Set();
 const $=id=>document.getElementById(id);
 function toggle(id){ $(id).classList.toggle('open'); }
 // Sections keep their server identity (original index); `order` is the
@@ -237,14 +256,24 @@ function signature(){
     s=>s.title+'('+s.items.join(',')+')').join('|');
 }
 function saveOrder(){
-  try{ localStorage.setItem(storeKey, JSON.stringify(order)); }catch(e){}
+  try{ localStorage.setItem(storeKey, JSON.stringify(
+    {order, tucked:[...tucked]})); }catch(e){}
 }
 function loadOrder(){
   order = packet.sections.map((_,i)=>i);
+  tucked = new Set();
+  const total = packet.sections.reduce((n,s)=>n+s.items.length,0);
   try{
     const saved = JSON.parse(localStorage.getItem(storeKey)||'null');
-    if(Array.isArray(saved) && saved.length===order.length &&
-       [...saved].sort((a,b)=>a-b).every((v,i)=>v===i)) order=saved;
+    // Back-compat: earlier builds stored the bare order array.
+    const savedOrder = Array.isArray(saved) ? saved
+                     : (saved && saved.order);
+    if(Array.isArray(savedOrder) && savedOrder.length===order.length &&
+       [...savedOrder].sort((a,b)=>a-b).every((v,i)=>v===i))
+      order=savedOrder;
+    if(saved && Array.isArray(saved.tucked))
+      tucked = new Set(saved.tucked.filter(
+        v=>Number.isInteger(v) && v>=0 && v<total));
   }catch(e){}
 }
 function orderedFlat(){
@@ -271,15 +300,54 @@ function renderRail(){
     grip.title='Drag to rearrange section';
     grip.setAttribute('aria-label','Drag to rearrange '+sec.title);
     h.appendChild(grip);
-    h.appendChild(document.createTextNode((pos+1)+' \u00b7 '+sec.title));
+    const mine=flat.map((f,idx)=>({f,idx})).filter(x=>x.f.sec===si);
+    const nTucked=mine.filter(x=>tucked.has(x.f.server)).length;
+    h.appendChild(document.createTextNode((pos+1)+' \u00b7 '+sec.title+
+      ' ('+(mine.length-nTucked)+
+      (nTucked?'/'+mine.length:'')+')'));
     wrap.appendChild(h);
-    flat.forEach((f,idx)=>{
-      if(f.sec!==si) return;
-      const label=f.label;
+    mine.filter(x=>!tucked.has(x.f.server)).forEach(({f,idx})=>{
+      const row=document.createElement('div'); row.className='row';
       const b=document.createElement('button');
-      b.className='item'; b.textContent=label; b.id='item-'+idx;
-      b.onclick=()=>show(idx); wrap.appendChild(b);
+      b.className='item'; b.textContent=f.label; b.id='item-'+idx;
+      b.onclick=()=>show(idx); row.appendChild(b);
+      const t=document.createElement('button');
+      t.className='tuckbtn'; t.textContent='\u2935';
+      t.title='Tuck out of the flight flow (x)';
+      t.setAttribute('aria-label','Tuck '+f.label);
+      t.onclick=()=>tuckItem(idx); row.appendChild(t);
+      wrap.appendChild(row);
     });
+    if(nTucked){
+      const d=document.createElement('button');
+      d.className='drawer';
+      d.textContent=(expanded.has(si)?'\u25be':'\u25b8')+
+        ' tucked ('+nTucked+')';
+      d.setAttribute('aria-expanded', expanded.has(si));
+      d.onclick=()=>{ expanded.has(si)?expanded.delete(si)
+                                      :expanded.add(si);
+                      rerenderKeep(); };
+      wrap.appendChild(d);
+      if(expanded.has(si)){
+        mine.filter(x=>tucked.has(x.f.server)).forEach(({f,idx})=>{
+          const row=document.createElement('div');
+          row.className='row tucked';
+          const b=document.createElement('button');
+          b.className='item'; b.textContent=f.label; b.id='item-'+idx;
+          b.onclick=()=>show(idx); row.appendChild(b);
+          const t=document.createElement('button');
+          t.className='tuckbtn'; t.textContent='\u21a9';
+          t.title='Untuck back into the flight flow';
+          t.setAttribute('aria-label','Untuck '+f.label);
+          t.onclick=()=>untuckItem(idx); row.appendChild(t);
+          wrap.appendChild(row);
+        });
+        const all=document.createElement('button');
+        all.className='untuckall';
+        all.textContent='Untuck all in '+sec.title+' (Shift+X)';
+        all.onclick=()=>untuckSection(si); wrap.appendChild(all);
+      }
+    }
     rail.appendChild(wrap);
     attachDrag(grip, wrap, si);
   });
@@ -302,10 +370,45 @@ function moveSection(si, delta){
 function resetOrder(){
   const keep=flat.length?flat[cur].server:0;
   order=packet.sections.map((_,i)=>i);
-  try{ localStorage.removeItem(storeKey); }catch(e){}
+  saveOrder();  // order resets; tucked items stay tucked
   renderRail();
   const idx=flat.findIndex(f=>f.server===keep);
   show(idx<0?0:idx, true);
+}
+function rerenderKeep(){
+  const keep=flat.length?flat[cur].server:0;
+  renderRail(); saveOrder();
+  const idx=flat.findIndex(f=>f.server===keep);
+  show(idx<0?0:idx, true);
+}
+function nextVisible(from, dir){
+  // Next untucked page in flight flow; -1 if none that way.
+  for(let i=from+dir;i>=0&&i<flat.length;i+=dir)
+    if(!tucked.has(flat[i].server)) return i;
+  return -1;
+}
+function step(dir){
+  const idx=nextVisible(cur, dir);
+  if(idx>=0) show(idx);
+}
+function tuckItem(idx){
+  tucked.add(flat[idx].server);
+  if(idx===cur){
+    // Advance to the next visible page (else previous, else stay).
+    let dest=nextVisible(cur,1);
+    if(dest<0) dest=nextVisible(cur,-1);
+    renderRail(); saveOrder();
+    show(dest<0?cur:dest);
+  } else rerenderKeep();
+}
+function untuckItem(idx){
+  tucked.delete(flat[idx].server);
+  rerenderKeep();
+}
+function untuckSection(si){
+  flat.forEach(f=>{ if(f.sec===si) tucked.delete(f.server); });
+  expanded.delete(si);
+  rerenderKeep();
 }
 function attachDrag(grip, wrap, si){
   // Pointer events: one path for mouse and touch.
@@ -354,7 +457,8 @@ async function load(){
     + `<button onclick="toggle('disc')">NOTAMs / disclaimer</button>`;
   $('discbody').innerHTML = packet.disclaimer.map(l=>`<p>${l}</p>`).join('');
   renderRail();
-  show(0);
+  const first=flat.findIndex(f=>!tucked.has(f.server));
+  show(first<0?0:first);
 }
 function show(i, keepView){
   if(!flat.length) return;
@@ -364,17 +468,25 @@ function show(i, keepView){
     el.scrollIntoView({block:'nearest'}); }
   const src='/page/'+flat[cur].server+'#zoom='+zoom+'&toolbar=0&navpanes=0';
   if(!keepView || !$('view').src.endsWith(src)) $('view').src=src;
-  $('pos').textContent=(cur+1)+' / '+flat.length+' — '+flat[cur].label;
+  const visible=flat.filter(f=>!tucked.has(f.server));
+  $('pos').textContent = tucked.has(flat[cur].server)
+    ? 'tucked — '+flat[cur].label
+    : (visible.indexOf(flat[cur])+1)+' / '+visible.length+
+      ' — '+flat[cur].label;
 }
 document.addEventListener('keydown',e=>{
   if(e.key==='J'||e.key===']') moveSection(flat[cur].sec, 1);
   else if(e.key==='K'||e.key==='[') moveSection(flat[cur].sec, -1);
-  else if(e.key==='j'||e.key==='ArrowDown'||e.key==='ArrowRight') show(cur+1);
-  else if(e.key==='k'||e.key==='ArrowUp'||e.key==='ArrowLeft') show(cur-1);
+  else if(e.key==='j'||e.key==='ArrowDown'||e.key==='ArrowRight') step(1);
+  else if(e.key==='k'||e.key==='ArrowUp'||e.key==='ArrowLeft') step(-1);
+  else if(e.key==='x') tuckItem(cur);
+  else if(e.key==='X') untuckSection(flat[cur].sec);
   else if(e.key==='0') resetOrder();
   else if(e.key>='1'&&e.key<='9'){
     const si=order[+e.key-1];
-    if(si!==undefined){ const idx=flat.findIndex(f=>f.sec===si);
+    if(si!==undefined){
+      let idx=flat.findIndex(f=>f.sec===si&&!tucked.has(f.server));
+      if(idx<0) idx=flat.findIndex(f=>f.sec===si);
       if(idx>=0) show(idx); }
   }
   else if(e.key==='+'||e.key==='='){ zoom=Math.min(400,zoom+25); show(cur); }
@@ -385,8 +497,8 @@ document.addEventListener('keydown',e=>{
   else if(e.key==='Escape'){ $('help').classList.remove('open');
                              $('disc').classList.remove('open'); }
 });
-$('next').onclick=()=>show(cur+1);
-$('prev').onclick=()=>show(cur-1);
+$('next').onclick=()=>step(1);
+$('prev').onclick=()=>step(-1);
 load();
 </script></body></html>
 """

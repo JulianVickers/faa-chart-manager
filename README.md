@@ -93,6 +93,16 @@ section; badges renumber live, `1..9` jumps in the current order,
 `0` (or the rail button) resets to command order. Your order is
 remembered in the browser (localStorage) for the same packet.
 
+All applicable charts load per airport — nothing is pre-filtered —
+but any item can be **tucked** out of the flight flow (⤵ button on
+the item, or `x` for the current page): tucked items collapse into a
+per-section "tucked (n)" drawer, are skipped by `j`/`k` and
+Prev/Next, and stay one tap away in the drawer for viewing or
+untucking (↩ per item, "Untuck all", or `Shift+X` for the current
+section). Section headers show visible/total counts when items are
+tucked. Tucks persist in localStorage with the section order, keyed
+to the same packet.
+
 ```sh
 python3 viewer.py --target /volume1/work/aviation/charts KVLD KATL \
     --chart Atlanta --enroute ENR_L19
