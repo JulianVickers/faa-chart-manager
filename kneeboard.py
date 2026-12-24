@@ -74,7 +74,12 @@ def current_edition(manifest, product, today):
 
 
 def plates_for_airport(target, edition_iso, ident):
-    """[(pdf_filename, chart_name)] for an airport, via d-TPP metafile."""
+    """[(pdf_filename, chart_name, chart_code)] for an airport.
+
+    chart_code is the FAA metafile type: APD (airport diagram),
+    DP (departure/SID), STR (STAR), IAP (approach), MIN (minimums,
+    skipped here), plus occasional others (LAH, HOT, ...).
+    """
     edition_dir = os.path.join(target, "dtpp", edition_iso)
     metafile = os.path.join(edition_dir, "d-TPP_Metafile.xml")
     if not os.path.exists(metafile):
@@ -94,12 +99,14 @@ def plates_for_airport(target, edition_iso, ident):
             for rec in elem.iter("record"):
                 # Skip MIN records: takeoff/alternate minima are
                 # whole-volume books (100+ pages), not airport plates.
-                if (rec.findtext("chart_code") or "").strip() == "MIN":
+                code = (rec.findtext("chart_code") or "").strip().upper()
+                if code == "MIN":
                     continue
                 pdf = rec.findtext("pdf_name")
                 if pdf:
                     found.append((pdf.strip(),
-                                  (rec.findtext("chart_name") or "").strip()))
+                                  (rec.findtext("chart_name") or "").strip(),
+                                  code))
             break
     # Airport diagram first, then the rest alphabetically.
     found.sort(key=lambda t: (0 if t[0].endswith("AD.PDF") else 1, t[1]))
@@ -267,7 +274,7 @@ def main(argv=None):
                 sys.exit("No plates found for %r in d-TPP edition %s "
                          "(check the identifier)." % (ident, iso))
             contents.append("%s: %d plate(s)" % (ident.upper(), len(plates)))
-            for pdf, chart_name in plates:
+            for pdf, chart_name, _code in plates:
                 sources.append(("%s %s" % (ident.upper(), chart_name),
                                 os.path.join(edition_dir, pdf)))
     if args.chart:

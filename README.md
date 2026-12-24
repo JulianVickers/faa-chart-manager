@@ -101,7 +101,16 @@ Prev/Next, and stay one tap away in the drawer for viewing or
 untucking (↩ per item, "Untuck all", or `Shift+X` for the current
 section). Section headers show visible/total counts when items are
 tucked. Tucks persist in localStorage with the section order, keyed
-to the same packet.
+to the same packet. Airport plates group by category from the FAA
+metafile `chart_code` — Airport Diagram (APD), Departures (DP),
+Arrivals (STAR), Approaches (IAP), Other — each with a count, a
+collapse toggle for the rail list (collapse hides rows only; `j`/`k`
+still flows through), and a tuck/untuck-whole-category button, so a
+115-plate hub airport is ~5 taps to curate instead of 110. Nothing
+is auto-tucked: everything loads visible, the pilot curates.
+Dragging a section taller than the screen auto-scrolls the rail at
+its edges and only reorders past the target's midpoint (no jitter);
+`Shift+J`/`Shift+K` is the reliable path for tall sections.
 
 ```sh
 python3 viewer.py --target /volume1/work/aviation/charts KVLD KATL \

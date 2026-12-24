@@ -20,6 +20,9 @@ Keyboard-first (laptop beside the sim, one hand on the yoke):
   drag section head rearrange sections into flight order
   0                 reset section order to command order
   x                 tuck current item out of the flight flow
+                    (airport plates group by category — Diagram /
+                    Departures / Arrivals / Approaches / Other — with
+                    per-category tuck/untuck and collapse)
   Shift+X           untuck all items in the current section
   + / -             zoom (browser PDF viewer zoom)
   f                 fullscreen
@@ -44,6 +47,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import kneeboard as kb
+
+# FAA d-TPP chart_code -> pilot-facing category.  MIN (minimums) is
+# excluded upstream as whole-volume books; unknown codes (LAH, HOT,
+# radar, ...) land in Other rather than vanishing.
+CATEGORIES = {
+    "APD": "Airport Diagram",
+    "DP": "Departures (SID/DP)",
+    "STR": "Arrivals (STAR)",
+    "STAR": "Arrivals (STAR)",
+    "IAP": "Approaches",
+}
 
 
 def build_packet(args):
@@ -94,8 +108,9 @@ def build_packet(args):
             sections.append({
                 "title": ident.upper(),
                 "items": [{"label": chart_name or pdf, "kind": "pdf",
+                           "cat": CATEGORIES.get(code, "Other"),
                            "src": os.path.join(edition_dir, pdf)}
-                          for pdf, chart_name in plates],
+                          for pdf, chart_name, code in plates],
             })
     if args.chart:
         iso, _ = editions["visual"]
@@ -137,7 +152,8 @@ def build_packet(args):
                      for p in wanted},
         "disclaimer": kb.DISCLAIMER,
         "sections": [{"title": s["title"],
-                      "items": [i["label"] for i in s["items"]]}
+                      "items": [{"label": i["label"],
+                                 "cat": i.get("cat")} for i in s["items"]]}
                      for s in sections],
     }
     return packet, sections
@@ -187,6 +203,14 @@ PAGE = """<!DOCTYPE html>
                   text-align:left; color:#aeb9c9; border-style:dashed;
                   font-size:.95em; }
   #rail .tucked .item { opacity:.55; font-size:.95em; }
+  #rail .cathead { display:flex; gap:.3em; align-items:stretch;
+                   margin:.7em 0 .15em; }
+  #rail .cathead .catname { flex:1; min-width:0; text-align:left;
+                   min-height:48px; padding:.55em .7em; color:#ffd166;
+                   text-transform:uppercase; letter-spacing:.08em;
+                   font-size:.92em; font-weight:700; }
+  #rail .cathead .cattuck { width:52px; min-height:48px; padding:0;
+                   font-size:1.1em; color:#aeb9c9; flex:none; }
   #rail .untuckall { width:100%; margin:.25em 0; min-height:44px;
                      color:#ffd166; font-size:.95em; }
   #stage { flex:1; position:relative; background:#05070a; }
@@ -223,11 +247,17 @@ PAGE = """<!DOCTYPE html>
 <div class="overlay" id="help"><div class="card"><h2>Keys</h2><table>
 <tr><td><b>j / k</b> or arrows</td><td>next / previous page</td></tr>
 <tr><td><b>1..9</b></td><td>jump to section (current order)</td></tr>
-<tr><td><b>Shift+J / Shift+K</b></td><td>move current section down / up
-([ and ] too)</td></tr>
+<tr><td><b>Shift+J / Shift+K</b></td><td><b>move current section down /
+up</b> ([ and ] too) — the reliable path for a section taller than
+the screen, where dragging is awkward</td></tr>
 <tr><td><b>drag &#9776;</b></td><td>drag a section header to rearrange
 sections into flight order</td></tr>
 <tr><td><b>0</b></td><td>reset section order to command order</td></tr>
+<tr><td><b>category &#2935;</b></td><td>airport plates group by category
+(Diagram / Departures / Arrivals / Approaches / Other); the button on a
+category header tucks or untucks the whole category at once, and the
+header itself collapses/expands the list (collapse only hides rail
+rows — j/k still flows through them; tuck is what skips)</td></tr>
 <tr><td><b>x</b></td><td>tuck current item out of the flight flow
 (skipped by j/k and Prev/Next; still in the section's tucked drawer)</td></tr>
 <tr><td><b>Shift+X</b></td><td>untuck all items in the current section</td></tr>
@@ -245,7 +275,11 @@ let packet=null, flat=[], cur=0, zoom=100, order=[], storeKey=null;
 // Tucked items: server page indices folded out of the flight flow.
 // They stay loaded and viewable (per-section drawer), but j/k and
 // Prev/Next skip them. Nothing is removed — tucking is reversible.
-let tucked=new Set(), expanded=new Set();
+let tucked=new Set(), expanded=new Set(), collapsedCats=new Set();
+const CAT_ORDER=['Airport Diagram','Departures (SID/DP)','Arrivals (STAR)',
+                 'Approaches','Other'];
+function itemLabel(it){ return typeof it==='string'?it:it.label; }
+function itemCat(it){ return typeof it==='string'?null:(it.cat||null); }
 const $=id=>document.getElementById(id);
 function toggle(id){ $(id).classList.toggle('open'); }
 // Sections keep their server identity (original index); `order` is the
@@ -253,11 +287,12 @@ function toggle(id){ $(id).classList.toggle('open'); }
 // infer flight sequence from argument order — rearranging is manual.
 function signature(){
   return 'kneeboard-order:' + packet.sections.map(
-    s=>s.title+'('+s.items.join(',')+')').join('|');
+    s=>s.title+'('+s.items.map(itemLabel).join(',')+')').join('|');
 }
 function saveOrder(){
   try{ localStorage.setItem(storeKey, JSON.stringify(
-    {order, tucked:[...tucked]})); }catch(e){}
+    {order, tucked:[...tucked], collapsedCats:[...collapsedCats]}));
+  }catch(e){}
 }
 function loadOrder(){
   order = packet.sections.map((_,i)=>i);
@@ -274,16 +309,19 @@ function loadOrder(){
     if(saved && Array.isArray(saved.tucked))
       tucked = new Set(saved.tucked.filter(
         v=>Number.isInteger(v) && v>=0 && v<total));
+    if(saved && Array.isArray(saved.collapsedCats))
+      collapsedCats = new Set(saved.collapsedCats.filter(
+        c=>typeof c==='string'));
   }catch(e){}
 }
 function orderedFlat(){
   // Pages in display order, each carrying its server page index.
   const out=[];
-  order.forEach(si=>packet.sections[si].items.forEach((label,ii)=>{
+  order.forEach(si=>packet.sections[si].items.forEach((it,ii)=>{
     let server=0;
     for(let s=0;s<si;s++) server+=packet.sections[s].items.length;
-    out.push({sec:si, title:packet.sections[si].title, label,
-              server:server+ii});
+    out.push({sec:si, title:packet.sections[si].title,
+              label:itemLabel(it), cat:itemCat(it), server:server+ii});
   }));
   return out;
 }
@@ -306,7 +344,11 @@ function renderRail(){
       ' ('+(mine.length-nTucked)+
       (nTucked?'/'+mine.length:'')+')'));
     wrap.appendChild(h);
-    mine.filter(x=>!tucked.has(x.f.server)).forEach(({f,idx})=>{
+    const visible=mine.filter(x=>!tucked.has(x.f.server));
+    const cats=[...new Set(mine.map(x=>x.f.cat))].sort((a,b)=>
+      CAT_ORDER.indexOf(a)-CAT_ORDER.indexOf(b));
+    const grouped = cats.length>1 || (cats.length===1 && cats[0]);
+    const renderItem=({f,idx})=>{
       const row=document.createElement('div'); row.className='row';
       const b=document.createElement('button');
       b.className='item'; b.textContent=f.label; b.id='item-'+idx;
@@ -317,6 +359,34 @@ function renderRail(){
       t.setAttribute('aria-label','Tuck '+f.label);
       t.onclick=()=>tuckItem(idx); row.appendChild(t);
       wrap.appendChild(row);
+    };
+    if(!grouped) visible.forEach(renderItem);
+    else cats.forEach(cat=>{
+      const inCat=mine.filter(x=>x.f.cat===cat);
+      const visCat=inCat.filter(x=>!tucked.has(x.f.server));
+      const key=si+'|'+cat;
+      const head=document.createElement('div'); head.className='cathead';
+      const name=document.createElement('button');
+      name.className='catname';
+      name.textContent=(collapsedCats.has(key)?'\u25b8 ':'\u25be ')+cat+
+        ' ('+visCat.length+(visCat.length<inCat.length?
+          '/'+inCat.length:'')+')';
+      name.setAttribute('aria-expanded', !collapsedCats.has(key));
+      name.title='Collapse/expand list (j/k still flows through)';
+      name.onclick=()=>{ collapsedCats.has(key)?
+          collapsedCats.delete(key):collapsedCats.add(key);
+        rerenderKeep(); };
+      head.appendChild(name);
+      const allTucked=visCat.length===0;
+      const tb=document.createElement('button');
+      tb.className='cattuck';
+      tb.textContent=allTucked?'\u21a9':'\u2935';
+      tb.title=allTucked?'Untuck whole category':'Tuck whole category';
+      tb.setAttribute('aria-label',(allTucked?'Untuck ':'Tuck ')+cat+
+        ' in '+sec.title);
+      tb.onclick=()=>tuckCategory(si,cat,allTucked);
+      head.appendChild(tb); wrap.appendChild(head);
+      if(!collapsedCats.has(key)) visCat.forEach(renderItem);
     });
     if(nTucked){
       const d=document.createElement('button');
@@ -410,29 +480,73 @@ function untuckSection(si){
   expanded.delete(si);
   rerenderKeep();
 }
+function tuckCategory(si, cat, untuck){
+  // Whole-category tuck/untuck: same tucked state as per-item tuck,
+  // so drawer, j/k skip and persistence compose unchanged.
+  const inCat=flat.filter(f=>f.sec===si&&f.cat===cat);
+  if(untuck){ inCat.forEach(f=>tucked.delete(f.server)); rerenderKeep();
+    return; }
+  const curTucked=inCat.some(f=>f.server===flat[cur].server);
+  inCat.forEach(f=>tucked.add(f.server));
+  if(curTucked){
+    let dest=nextVisible(cur,1);
+    if(dest<0) dest=nextVisible(cur,-1);
+    renderRail(); saveOrder(); show(dest<0?cur:dest);
+  } else rerenderKeep();
+}
 function attachDrag(grip, wrap, si){
-  // Pointer events: one path for mouse and touch.
+  // Pointer events: one path for mouse and touch.  Reorder only when
+  // the pointer crosses the target section's midpoint (plus a small
+  // hysteresis band) — crossing a tall section's edge alone no
+  // longer flip-flops the order (the jitter Julian felt at KATL).
+  // Near the rail's top/bottom edge the rail auto-scrolls, so a
+  // section taller than the viewport can still be dragged; for
+  // those, Shift+J/K remains the reliable path (see help).
   grip.addEventListener('pointerdown', e=>{
     e.preventDefault();
     grip.setPointerCapture(e.pointerId);
     wrap.classList.add('dragging');
-    const move=ev=>{
+    let lastY=e.clientY, scrollTimer=null;
+    const rail=$('rail');
+    const tryReorder=y=>{
       const secs=[...document.querySelectorAll('#rail .sec')];
       const target=secs.find(el=>{
         const r=el.getBoundingClientRect();
-        return ev.clientY>=r.top && ev.clientY<=r.bottom;
+        return y>=r.top && y<=r.bottom;
       });
       if(!target || target===wrap) return;
       const from=order.indexOf(si), to=order.indexOf(+target.dataset.sec);
       if(from<0||to<0||from===to) return;
+      const r=target.getBoundingClientRect(), mid=r.top+r.height/2;
+      const HYST=10;
+      if(to>from && y<mid+HYST) return;   // dragging down: pass midpoint
+      if(to<from && y>mid-HYST) return;   // dragging up: pass midpoint
       const keep=flat[cur].server;
       order.splice(from,1); order.splice(to,0,si);
       applyOrder(keep);
-      const moved=document.querySelector(
-        '#rail .sec[data-sec="'+si+'"]');
-      if(moved) moved.classList.add('dragging');
+      wrap=document.querySelector('#rail .sec[data-sec="'+si+'"]')||wrap;
+      wrap.classList.add('dragging');
+    };
+    const move=ev=>{
+      lastY=ev.clientY;
+      tryReorder(lastY);
+      const rr=rail.getBoundingClientRect(), EDGE=56;
+      const dy = lastY<rr.top+EDGE ? -Math.ceil((rr.top+EDGE-lastY)/4)
+               : lastY>rr.bottom-EDGE ? Math.ceil((lastY-(rr.bottom-EDGE))/4)
+               : 0;
+      if(dy && !scrollTimer){
+        scrollTimer=setInterval(()=>{
+          const rr2=rail.getBoundingClientRect();
+          const d = lastY<rr2.top+EDGE ? -12
+                  : lastY>rr2.bottom-EDGE ? 12 : 0;
+          if(!d){ clearInterval(scrollTimer); scrollTimer=null; return; }
+          rail.scrollTop+=d;
+          tryReorder(lastY);
+        }, 30);
+      }
     };
     const up=()=>{
+      if(scrollTimer) clearInterval(scrollTimer);
       document.removeEventListener('pointermove',move);
       document.removeEventListener('pointerup',up);
       document.removeEventListener('pointercancel',up);
