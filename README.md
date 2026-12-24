@@ -85,7 +85,13 @@ excluded), plus any `--chart` visual, `--enroute` chart, or
 viewer in the browser — dark, glanceable, left-rail index with big
 tap targets, persistent currency strip (edition dates always
 visible), keyboard-first: `j`/`k` flip, `1..9` jump sections,
-`+`/`-` zoom, `f` fullscreen, `?` help.
+`+`/`-` zoom, `f` fullscreen, `?` help. Sections are NOT assumed to
+be in flight order just because of argument order (a third airport
+might be a fuel stop): drag a section header (☰) to rearrange the
+groups manually, or `Shift+J`/`Shift+K` (`[`/`]`) to move the current
+section; badges renumber live, `1..9` jumps in the current order,
+`0` (or the rail button) resets to command order. Your order is
+remembered in the browser (localStorage) for the same packet.
 
 ```sh
 python3 viewer.py --target /volume1/work/aviation/charts KVLD KATL \

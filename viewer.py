@@ -15,7 +15,10 @@ than a glance away.
 
 Keyboard-first (laptop beside the sim, one hand on the yoke):
   j / k or arrows   next / previous page
-  1..9              jump to section
+  1..9              jump to section (current order)
+  Shift+J / Shift+K move current section down / up ([ ] too)
+  drag section head rearrange sections into flight order
+  0                 reset section order to command order
   + / -             zoom (browser PDF viewer zoom)
   f                 fullscreen
   ?                 help
@@ -163,6 +166,13 @@ PAGE = """<!DOCTYPE html>
   #rail h2 { font-size:.95em; text-transform:uppercase; letter-spacing:.12em;
              color:#ffd166; margin:.9em .3em .4em; }
   #rail h2:first-child { margin-top:.2em; }
+  #rail .sec { border-radius:8px; }
+  #rail .sec.dragging { opacity:.45; outline:2px dashed #ffd166; }
+  #rail h2 .grip { cursor:grab; touch-action:none; user-select:none;
+                   -webkit-user-select:none; display:inline-block;
+                   padding:.35em .45em; margin:-.35em 0; color:#aeb9c9; }
+  #rail h2 .grip:active { cursor:grabbing; }
+  #resetorder { width:100%; margin-top:1em; min-height:44px; }
   #rail .item { display:block; width:100%; text-align:left; margin:.25em 0;
                 padding:.7em .8em; min-height:52px; font-size:1.02em; }
   #rail .item.active { background:#2a9d8f; color:#06231f; font-weight:700;
@@ -200,7 +210,12 @@ PAGE = """<!DOCTYPE html>
 </div>
 <div class="overlay" id="help"><div class="card"><h2>Keys</h2><table>
 <tr><td><b>j / k</b> or arrows</td><td>next / previous page</td></tr>
-<tr><td><b>1..9</b></td><td>jump to section</td></tr>
+<tr><td><b>1..9</b></td><td>jump to section (current order)</td></tr>
+<tr><td><b>Shift+J / Shift+K</b></td><td>move current section down / up
+([ and ] too)</td></tr>
+<tr><td><b>drag &#9776;</b></td><td>drag a section header to rearrange
+sections into flight order</td></tr>
+<tr><td><b>0</b></td><td>reset section order to command order</td></tr>
 <tr><td><b>+ / -</b></td><td>zoom</td></tr>
 <tr><td><b>f</b></td><td>fullscreen</td></tr>
 <tr><td><b>?</b></td><td>this help</td></tr></table>
@@ -211,47 +226,156 @@ PAGE = """<!DOCTYPE html>
 <p style="margin-top:.8em"><button onclick="toggle('disc')">Close</button></p>
 </div></div>
 <script>
-let packet=null, flat=[], cur=0, zoom=100;
+let packet=null, flat=[], cur=0, zoom=100, order=[], storeKey=null;
 const $=id=>document.getElementById(id);
 function toggle(id){ $(id).classList.toggle('open'); }
+// Sections keep their server identity (original index); `order` is the
+// display permutation the pilot chose. The server is never told to
+// infer flight sequence from argument order — rearranging is manual.
+function signature(){
+  return 'kneeboard-order:' + packet.sections.map(
+    s=>s.title+'('+s.items.join(',')+')').join('|');
+}
+function saveOrder(){
+  try{ localStorage.setItem(storeKey, JSON.stringify(order)); }catch(e){}
+}
+function loadOrder(){
+  order = packet.sections.map((_,i)=>i);
+  try{
+    const saved = JSON.parse(localStorage.getItem(storeKey)||'null');
+    if(Array.isArray(saved) && saved.length===order.length &&
+       [...saved].sort((a,b)=>a-b).every((v,i)=>v===i)) order=saved;
+  }catch(e){}
+}
+function orderedFlat(){
+  // Pages in display order, each carrying its server page index.
+  const out=[];
+  order.forEach(si=>packet.sections[si].items.forEach((label,ii)=>{
+    let server=0;
+    for(let s=0;s<si;s++) server+=packet.sections[s].items.length;
+    out.push({sec:si, title:packet.sections[si].title, label,
+              server:server+ii});
+  }));
+  return out;
+}
+function renderRail(){
+  flat = orderedFlat();
+  const rail=$('rail'); rail.innerHTML='';
+  order.forEach((si,pos)=>{
+    const sec=packet.sections[si];
+    const wrap=document.createElement('div');
+    wrap.className='sec'; wrap.dataset.sec=si;
+    const h=document.createElement('h2');
+    const grip=document.createElement('span');
+    grip.className='grip'; grip.textContent='\u2630 ';
+    grip.title='Drag to rearrange section';
+    grip.setAttribute('aria-label','Drag to rearrange '+sec.title);
+    h.appendChild(grip);
+    h.appendChild(document.createTextNode((pos+1)+' \u00b7 '+sec.title));
+    wrap.appendChild(h);
+    flat.forEach((f,idx)=>{
+      if(f.sec!==si) return;
+      const label=f.label;
+      const b=document.createElement('button');
+      b.className='item'; b.textContent=label; b.id='item-'+idx;
+      b.onclick=()=>show(idx); wrap.appendChild(b);
+    });
+    rail.appendChild(wrap);
+    attachDrag(grip, wrap, si);
+  });
+  const reset=document.createElement('button');
+  reset.id='resetorder'; reset.textContent='Reset section order (0)';
+  reset.onclick=resetOrder; rail.appendChild(reset);
+}
+function applyOrder(keepServer){
+  renderRail(); saveOrder();
+  const idx=flat.findIndex(f=>f.server===keepServer);
+  show(idx<0?0:idx, true);
+}
+function moveSection(si, delta){
+  const pos=order.indexOf(si), next=pos+delta;
+  if(pos<0||next<0||next>=order.length) return;
+  const keep=flat[cur].server;
+  [order[pos],order[next]]=[order[next],order[pos]];
+  applyOrder(keep);
+}
+function resetOrder(){
+  const keep=flat.length?flat[cur].server:0;
+  order=packet.sections.map((_,i)=>i);
+  try{ localStorage.removeItem(storeKey); }catch(e){}
+  renderRail();
+  const idx=flat.findIndex(f=>f.server===keep);
+  show(idx<0?0:idx, true);
+}
+function attachDrag(grip, wrap, si){
+  // Pointer events: one path for mouse and touch.
+  grip.addEventListener('pointerdown', e=>{
+    e.preventDefault();
+    grip.setPointerCapture(e.pointerId);
+    wrap.classList.add('dragging');
+    const move=ev=>{
+      const secs=[...document.querySelectorAll('#rail .sec')];
+      const target=secs.find(el=>{
+        const r=el.getBoundingClientRect();
+        return ev.clientY>=r.top && ev.clientY<=r.bottom;
+      });
+      if(!target || target===wrap) return;
+      const from=order.indexOf(si), to=order.indexOf(+target.dataset.sec);
+      if(from<0||to<0||from===to) return;
+      const keep=flat[cur].server;
+      order.splice(from,1); order.splice(to,0,si);
+      applyOrder(keep);
+      const moved=document.querySelector(
+        '#rail .sec[data-sec="'+si+'"]');
+      if(moved) moved.classList.add('dragging');
+    };
+    const up=()=>{
+      document.removeEventListener('pointermove',move);
+      document.removeEventListener('pointerup',up);
+      document.removeEventListener('pointercancel',up);
+      document.querySelectorAll('#rail .sec.dragging')
+        .forEach(el=>el.classList.remove('dragging'));
+      saveOrder();
+    };
+    document.addEventListener('pointermove',move);
+    document.addEventListener('pointerup',up);
+    document.addEventListener('pointercancel',up);
+  });
+}
 async function load(){
   packet = await (await fetch('/api/packet.json')).json();
+  storeKey = signature(); loadOrder();
   if(packet.expired.length) document.body.classList.add('expired');
   const eds = Object.entries(packet.editions).map(([p,e]) =>
-    `<span class="ed">${p} <b>${e.effective} \\u2192 ${e.superseded}</b></span>`).join('');
+    `<span class="ed">${p} <b>${e.effective} \u2192 ${e.superseded}</b></span>`).join('');
   $('strip').className = packet.expired.length ? 'expired' : '';
   $('strip').innerHTML = `<b>KNEEBOARD</b>${packet.expired.length?' <b style="color:#e63946">EXPIRED — GROUND STUDY ONLY</b>':''}`
     + eds + `<span class="ed">generated ${packet.generated}</span>`
     + `<button onclick="toggle('disc')">NOTAMs / disclaimer</button>`;
   $('discbody').innerHTML = packet.disclaimer.map(l=>`<p>${l}</p>`).join('');
-  const rail=$('rail'); rail.innerHTML='';
-  packet.sections.forEach((sec,si)=>{
-    const h=document.createElement('h2'); h.textContent=(si+1)+' · '+sec.title;
-    rail.appendChild(h);
-    sec.items.forEach(label=>{
-      const idx=flat.length; flat.push({sec:sec.title,label});
-      const b=document.createElement('button');
-      b.className='item'; b.textContent=label; b.id='item-'+idx;
-      b.onclick=()=>show(idx); rail.appendChild(b);
-    });
-  });
+  renderRail();
   show(0);
 }
-function show(i){
+function show(i, keepView){
   if(!flat.length) return;
   cur=Math.max(0,Math.min(flat.length-1,i));
   document.querySelectorAll('#rail .item').forEach(el=>el.classList.remove('active'));
-  const el=$('item-'+cur); el.classList.add('active');
-  el.scrollIntoView({block:'nearest'});
-  $('view').src='/page/'+cur+'#zoom='+zoom+'&toolbar=0&navpanes=0';
+  const el=$('item-'+cur); if(el){ el.classList.add('active');
+    el.scrollIntoView({block:'nearest'}); }
+  const src='/page/'+flat[cur].server+'#zoom='+zoom+'&toolbar=0&navpanes=0';
+  if(!keepView || !$('view').src.endsWith(src)) $('view').src=src;
   $('pos').textContent=(cur+1)+' / '+flat.length+' — '+flat[cur].label;
 }
 document.addEventListener('keydown',e=>{
-  if(e.key==='j'||e.key==='ArrowDown'||e.key==='ArrowRight') show(cur+1);
+  if(e.key==='J'||e.key===']') moveSection(flat[cur].sec, 1);
+  else if(e.key==='K'||e.key==='[') moveSection(flat[cur].sec, -1);
+  else if(e.key==='j'||e.key==='ArrowDown'||e.key==='ArrowRight') show(cur+1);
   else if(e.key==='k'||e.key==='ArrowUp'||e.key==='ArrowLeft') show(cur-1);
+  else if(e.key==='0') resetOrder();
   else if(e.key>='1'&&e.key<='9'){
-    let n=0; for(let s=0;s<packet.sections.length;s++){
-      if(s===+e.key-1){ show(n); break; } n+=packet.sections[s].items.length; }
+    const si=order[+e.key-1];
+    if(si!==undefined){ const idx=flat.findIndex(f=>f.sec===si);
+      if(idx>=0) show(idx); }
   }
   else if(e.key==='+'||e.key==='='){ zoom=Math.min(400,zoom+25); show(cur); }
   else if(e.key==='-'){ zoom=Math.max(25,zoom-25); show(cur); }
