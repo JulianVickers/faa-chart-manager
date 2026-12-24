@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+"""
+viewer.py — local kneeboard viewer for the FAA chart library.
+
+Rung 2 toward a tablet kneeboard: a cockpit packet viewer, not a
+document viewer.  Dark, high-contrast, glanceable.  Left rail is the
+packet index (airports -> plates, charts) with big tap targets; the
+main pane is the current page, large; a persistent currency strip
+shows edition effective -> superseded dates so currency is never more
+than a glance away.
+
+  python3 viewer.py --target /volume1/work/aviation/charts KVLD KATL \
+      --chart Atlanta --enroute ENR_L19
+  # then open http://127.0.0.1:8766
+
+Keyboard-first (laptop beside the sim, one hand on the yoke):
+  j / k or arrows   next / previous page
+  1..9              jump to section
+  + / -             zoom (browser PDF viewer zoom)
+  f                 fullscreen
+  ?                 help
+
+Touch targets are sized for the future tablet version.  No external
+dependencies in the page itself — it works offline on a LAN/NAS.
+Binds localhost by default; pass --host 0.0.0.0 to serve the LAN
+(there is no auth — only do that on a network you trust).
+
+Currency rules are kneeboard.py's, reused by import: expired
+editions refuse to serve; --allow-expired serves watermarked for
+ground study only.
+"""
+
+import argparse
+import datetime as dt
+import json
+import os
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import kneeboard as kb
+
+
+def build_packet(args):
+    """Resolve editions + sections, enforcing the currency gate.
+
+    Returns (packet_dict, expired_list).  Exits 2 on expired editions
+    unless --allow-expired, exactly like kneeboard.py.
+    """
+    today = dt.date.fromisoformat(args.today) if args.today else dt.date.today()
+    manifest = kb.load_manifest(args.target)
+
+    wanted = []
+    if args.airports:
+        wanted.append("dtpp")
+    if args.chart:
+        wanted.append("visual")
+    if args.enroute:
+        wanted.append("enroute")
+    if args.supplement:
+        wanted.append("afd")
+
+    editions, expired = {}, []
+    for product in wanted:
+        iso, entry = kb.current_edition(manifest, product, today)
+        editions[product] = (iso, entry)
+        if today >= dt.date.fromisoformat(entry["superseded"]):
+            expired.append("%s edition %s superseded %s"
+                           % (product, entry["effective"],
+                              entry["superseded"]))
+    if expired and not args.allow_expired:
+        print("REFUSING to serve packet — expired chart edition(s):",
+              file=sys.stderr)
+        for e in expired:
+            print("  * " + e, file=sys.stderr)
+        print("Run chartsync.py to update the library, or pass "
+              "--allow-expired for watermarked ground study.",
+              file=sys.stderr)
+        sys.exit(2)
+
+    sections = []   # [{title, items:[{label, kind, src}]}]
+    if args.airports:
+        iso, _ = editions["dtpp"]
+        for ident in args.airports:
+            edition_dir, plates = kb.plates_for_airport(args.target, iso, ident)
+            if not plates:
+                sys.exit("No plates found for %r in d-TPP edition %s"
+                         % (ident, iso))
+            sections.append({
+                "title": ident.upper(),
+                "items": [{"label": chart_name or pdf, "kind": "pdf",
+                           "src": os.path.join(edition_dir, pdf)}
+                          for pdf, chart_name in plates],
+            })
+    if args.chart:
+        iso, _ = editions["visual"]
+        sections.append({
+            "title": "Sectional / TAC",
+            "items": [{"label": c, "kind": "pdf",
+                       "src": kb.find_visual(args.target, iso, c)}
+                      for c in args.chart],
+        })
+    if args.enroute:
+        iso, _ = editions["enroute"]
+        sections.append({
+            "title": "Enroute",
+            "items": [{"label": c, "kind": "enroute", "chart": c,
+                       "edition": iso} for c in args.enroute],
+        })
+    if args.supplement:
+        iso, _ = editions["afd"]
+        edition_dir = os.path.join(args.target, "afd", iso)
+        for prefix in args.supplement:
+            pages = sorted(n for n in os.listdir(edition_dir)
+                           if n.upper().startswith(prefix.upper() + "_")
+                           and n.lower().endswith(".pdf"))
+            if not pages:
+                sys.exit("No Chart Supplement pages with prefix %r in %s"
+                         % (prefix, iso))
+            sections.append({
+                "title": "Supplement %s" % prefix.upper(),
+                "items": [{"label": p, "kind": "pdf",
+                           "src": os.path.join(edition_dir, p)}
+                          for p in pages],
+            })
+
+    packet = {
+        "generated": today.isoformat(),
+        "expired": expired,
+        "editions": {p: {"effective": editions[p][1]["effective"],
+                         "superseded": editions[p][1]["superseded"]}
+                     for p in wanted},
+        "disclaimer": kb.DISCLAIMER,
+        "sections": [{"title": s["title"],
+                      "items": [i["label"] for i in s["items"]]}
+                     for s in sections],
+    }
+    return packet, sections
+
+
+PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kneeboard</title>
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  body { background:#0b0e13; color:#e8edf4; font:16px/1.4 system-ui,sans-serif;
+         height:100vh; display:flex; flex-direction:column; overflow:hidden; }
+  #strip { display:flex; gap:1.2em; align-items:center; padding:.45em .9em;
+           background:#131926; border-bottom:2px solid #2a9d8f; flex-wrap:wrap; }
+  #strip.expired { border-bottom-color:#e63946; background:#2a1215; }
+  #strip b { color:#ffd166; letter-spacing:.04em; }
+  #strip .ed { color:#aeb9c9; font-size:.92em; }
+  #strip .ed b { color:#e8edf4; }
+  #strip button { margin-left:auto; }
+  button { background:#1d2739; color:#e8edf4; border:1px solid #3a4a66;
+           border-radius:8px; padding:.5em 1em; font-size:1em; cursor:pointer;
+           min-height:48px; }
+  button:active, button:focus-visible { outline:2px solid #ffd166; }
+  #main { flex:1; display:flex; min-height:0; }
+  #rail { width:300px; min-width:220px; overflow-y:auto; background:#0f141f;
+          border-right:1px solid #26314a; padding:.6em; }
+  #rail h2 { font-size:.95em; text-transform:uppercase; letter-spacing:.12em;
+             color:#ffd166; margin:.9em .3em .4em; }
+  #rail h2:first-child { margin-top:.2em; }
+  #rail .item { display:block; width:100%; text-align:left; margin:.25em 0;
+                padding:.7em .8em; min-height:52px; font-size:1.02em; }
+  #rail .item.active { background:#2a9d8f; color:#06231f; font-weight:700;
+                       border-color:#2a9d8f; }
+  #stage { flex:1; position:relative; background:#05070a; }
+  #stage iframe { width:100%; height:100%; border:0; }
+  #wm { position:absolute; inset:0; display:none; place-items:center;
+        pointer-events:none; }
+  #wm span { font-size:15vw; font-weight:900; color:rgba(230,57,70,.28);
+             transform:rotate(-24deg); letter-spacing:.1em; }
+  body.expired #wm { display:grid; }
+  #bar { display:flex; gap:.6em; align-items:center; padding:.5em .9em;
+         background:#131926; border-top:1px solid #26314a; }
+  #bar .nav { flex:1; font-size:1.25em; min-height:60px; }
+  #pos { color:#aeb9c9; min-width:9em; text-align:center; }
+  .overlay { position:fixed; inset:0; background:rgba(4,6,10,.88);
+             display:none; place-items:center; z-index:9; }
+  .overlay.open { display:grid; }
+  .card { background:#131926; border:1px solid #3a4a66; border-radius:12px;
+          padding:1.4em 1.6em; max-width:min(92vw,560px); }
+  .card h2 { color:#ffd166; margin-bottom:.6em; }
+  .card td { padding:.25em 1em .25em 0; }
+  @media (max-width:760px) { #rail { width:38vw; } }
+</style></head><body>
+<div id="strip"></div>
+<div id="main">
+  <nav id="rail" aria-label="Packet index"></nav>
+  <div id="stage"><iframe id="view" title="Chart page"></iframe>
+    <div id="wm"><span>EXPIRED</span></div></div>
+</div>
+<div id="bar">
+  <button class="nav" id="prev">&#9664; Prev</button>
+  <div id="pos"></div>
+  <button class="nav" id="next">Next &#9654;</button>
+</div>
+<div class="overlay" id="help"><div class="card"><h2>Keys</h2><table>
+<tr><td><b>j / k</b> or arrows</td><td>next / previous page</td></tr>
+<tr><td><b>1..9</b></td><td>jump to section</td></tr>
+<tr><td><b>+ / -</b></td><td>zoom</td></tr>
+<tr><td><b>f</b></td><td>fullscreen</td></tr>
+<tr><td><b>?</b></td><td>this help</td></tr></table>
+<p style="margin-top:.8em"><button onclick="toggle('help')">Close</button></p>
+</div></div>
+<div class="overlay" id="disc"><div class="card"><h2>Preflight disclaimer</h2>
+<div id="discbody"></div>
+<p style="margin-top:.8em"><button onclick="toggle('disc')">Close</button></p>
+</div></div>
+<script>
+let packet=null, flat=[], cur=0, zoom=100;
+const $=id=>document.getElementById(id);
+function toggle(id){ $(id).classList.toggle('open'); }
+async function load(){
+  packet = await (await fetch('/api/packet.json')).json();
+  if(packet.expired.length) document.body.classList.add('expired');
+  const eds = Object.entries(packet.editions).map(([p,e]) =>
+    `<span class="ed">${p} <b>${e.effective} \\u2192 ${e.superseded}</b></span>`).join('');
+  $('strip').className = packet.expired.length ? 'expired' : '';
+  $('strip').innerHTML = `<b>KNEEBOARD</b>${packet.expired.length?' <b style="color:#e63946">EXPIRED — GROUND STUDY ONLY</b>':''}`
+    + eds + `<span class="ed">generated ${packet.generated}</span>`
+    + `<button onclick="toggle('disc')">NOTAMs / disclaimer</button>`;
+  $('discbody').innerHTML = packet.disclaimer.map(l=>`<p>${l}</p>`).join('');
+  const rail=$('rail'); rail.innerHTML='';
+  packet.sections.forEach((sec,si)=>{
+    const h=document.createElement('h2'); h.textContent=(si+1)+' · '+sec.title;
+    rail.appendChild(h);
+    sec.items.forEach(label=>{
+      const idx=flat.length; flat.push({sec:sec.title,label});
+      const b=document.createElement('button');
+      b.className='item'; b.textContent=label; b.id='item-'+idx;
+      b.onclick=()=>show(idx); rail.appendChild(b);
+    });
+  });
+  show(0);
+}
+function show(i){
+  if(!flat.length) return;
+  cur=Math.max(0,Math.min(flat.length-1,i));
+  document.querySelectorAll('#rail .item').forEach(el=>el.classList.remove('active'));
+  const el=$('item-'+cur); el.classList.add('active');
+  el.scrollIntoView({block:'nearest'});
+  $('view').src='/page/'+cur+'#zoom='+zoom+'&toolbar=0&navpanes=0';
+  $('pos').textContent=(cur+1)+' / '+flat.length+' — '+flat[cur].label;
+}
+document.addEventListener('keydown',e=>{
+  if(e.key==='j'||e.key==='ArrowDown'||e.key==='ArrowRight') show(cur+1);
+  else if(e.key==='k'||e.key==='ArrowUp'||e.key==='ArrowLeft') show(cur-1);
+  else if(e.key>='1'&&e.key<='9'){
+    let n=0; for(let s=0;s<packet.sections.length;s++){
+      if(s===+e.key-1){ show(n); break; } n+=packet.sections[s].items.length; }
+  }
+  else if(e.key==='+'||e.key==='='){ zoom=Math.min(400,zoom+25); show(cur); }
+  else if(e.key==='-'){ zoom=Math.max(25,zoom-25); show(cur); }
+  else if(e.key==='f'){ document.fullscreenElement?document.exitFullscreen()
+                        :document.documentElement.requestFullscreen(); }
+  else if(e.key==='?') toggle('help');
+  else if(e.key==='Escape'){ $('help').classList.remove('open');
+                             $('disc').classList.remove('open'); }
+});
+$('next').onclick=()=>show(cur+1);
+$('prev').onclick=()=>show(cur-1);
+load();
+</script></body></html>
+"""
+
+
+def make_handler(packet, sections, args):
+    flat = [item for s in sections for item in s["items"]]
+    cache = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *a):  # keep the terminal quiet
+            pass
+
+        def send_bytes(self, body, ctype):
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path in ("/", "/index.html"):
+                return self.send_bytes(PAGE.encode(), "text/html; charset=utf-8")
+            if self.path == "/api/packet.json":
+                return self.send_bytes(json.dumps(packet).encode(),
+                                       "application/json")
+            if self.path.startswith("/page/"):
+                try:
+                    idx = int(self.path.split("/")[2].split("#")[0])
+                    item = flat[idx]
+                except (ValueError, IndexError):
+                    return self.send_error(404)
+                if idx not in cache:
+                    if item["kind"] == "enroute":
+                        buf = kb.find_enroute_pdf(args.target, item["edition"],
+                                                  item["chart"],
+                                                  args.enroute_max_px)
+                        cache[idx] = buf.read()
+                    else:
+                        with open(item["src"], "rb") as f:
+                            cache[idx] = f.read()
+                return self.send_bytes(cache[idx], "application/pdf")
+            return self.send_error(404)
+
+    return Handler
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[2])
+    ap.add_argument("airports", nargs="*", help="airport IDs, e.g. KVLD KATL")
+    ap.add_argument("--target", default="./charts")
+    ap.add_argument("--chart", action="append", default=[],
+                    help="visual chart name, e.g. Atlanta, Charlotte_TAC")
+    ap.add_argument("--enroute", action="append", default=[],
+                    help="enroute chart name, e.g. ENR_L19")
+    ap.add_argument("--supplement", action="append", default=[],
+                    help="Chart Supplement volume prefix, e.g. SE, NE")
+    ap.add_argument("--host", default="127.0.0.1",
+                    help="bind address (default localhost; 0.0.0.0 = LAN, "
+                         "no auth — trusted networks only)")
+    ap.add_argument("--port", type=int, default=8766)
+    ap.add_argument("--enroute-max-px", type=int, default=6000)
+    ap.add_argument("--allow-expired", action="store_true",
+                    help="serve expired editions watermarked (ground study)")
+    ap.add_argument("--today", default=None, help="testing: YYYY-MM-DD")
+    args = ap.parse_args(argv)
+    if not (args.airports or args.chart or args.enroute or args.supplement):
+        ap.error("give at least one airport ID or --chart/--enroute/"
+                 "--supplement")
+
+    packet, sections = build_packet(args)
+    server = ThreadingHTTPServer((args.host, args.port),
+                                 make_handler(packet, sections, args))
+    n = sum(len(s["items"]) for s in sections)
+    print("Kneeboard viewer: %d page(s), %d section(s)%s"
+          % (n, len(sections),
+             "  [EXPIRED - watermarked]" if packet["expired"] else ""))
+    print("Open http://%s:%d  (Ctrl-C to stop)"
+          % ("127.0.0.1" if args.host == "0.0.0.0" else args.host, args.port))
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopped.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

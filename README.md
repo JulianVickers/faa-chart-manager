@@ -79,6 +79,26 @@ procedure plates per airport (takeoff/alternate minima volume books
 excluded), plus any `--chart` visual, `--enroute` chart, or
 `--supplement SE` Chart Supplement volume you name.
 
+## Kneeboard viewer (laptop / sim, tablet later)
+
+`viewer.py` serves the same packet kneeboard.py prints, as a cockpit
+viewer in the browser — dark, glanceable, left-rail index with big
+tap targets, persistent currency strip (edition dates always
+visible), keyboard-first: `j`/`k` flip, `1..9` jump sections,
+`+`/`-` zoom, `f` fullscreen, `?` help.
+
+```sh
+python3 viewer.py --target /volume1/work/aviation/charts KVLD KATL \
+    --chart Atlanta --enroute ENR_L19
+# open http://127.0.0.1:8766
+```
+
+Binds localhost by default. `--host 0.0.0.0` serves your LAN (no
+auth — trusted networks only), which is the path to a tablet on
+home/airport Wi-Fi. No CDN or external assets: it works offline.
+Expired editions refuse to serve, same rule as the printed packet;
+`--allow-expired` serves watermarked for ground study.
+
 ## Scheduling on a NAS
 
 **Synology:** Control Panel → Task Scheduler → Create → Scheduled
@@ -134,11 +154,14 @@ If this graduates to serving pilots at the airport:
 
 - `chartsync.py` — updater/auditor. Python 3.9+, stdlib only.
 - `kneeboard.py` — packet builder. Needs `pypdf` + `Pillow` (enroute GeoTIFF conversion).
+- `viewer.py` — local kneeboard viewer (stdlib server; reuses kneeboard.py).
 - Library layout: `<target>/<product>/<effective-date>/<files>` plus
   `<target>/manifest.json`. Chart data is never committed to git.
 
 ## Roadmap
 
+- Tablet kneeboard: viewer.py is rung 2 (laptop/sim); PWA/offline
+  caching for the airport is rung 3.
 - Route-based kneeboard packets: sectional/enroute crops along a route,
   not just plates by airport.
 - FAA charting notices / safety alerts fetch (currently a documented
