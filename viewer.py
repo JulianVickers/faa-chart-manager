@@ -22,7 +22,8 @@ Keyboard-first (laptop beside the sim, one hand on the yoke):
   x                 tuck current item out of the flight flow
                     (airport plates group by category — Diagram /
                     Departures / Arrivals / Approaches / Other — with
-                    per-category tuck/untuck and collapse)
+                    per-category tuck/untuck and collapse; the tucked
+                    drawer recreates the same groups for sifting)
   Shift+X           untuck all items in the current section
   r                 rotate current page 90 degrees (many SID/STAR/
                     diagram plates are landscape); remembered per page
@@ -206,6 +207,8 @@ PAGE = """<!DOCTYPE html>
                   text-align:left; color:#aeb9c9; border-style:dashed;
                   font-size:.95em; }
   #rail .tucked .item { opacity:.55; font-size:.95em; }
+  #rail .tuckedcat .catname { opacity:.75; display:flex;
+                   align-items:center; }
   #rail .cathead { display:flex; gap:.3em; align-items:stretch;
                    margin:.7em 0 .15em; }
   #rail .cathead .catname { flex:1; min-width:0; text-align:left;
@@ -272,7 +275,11 @@ down to one visible document flattens: no header, the document sits
 directly in the section; untuck another and the group returns. Tuck
 the whole category and its header disappears too — the documents wait
 in the section's tucked drawer below; untuck from there (or Shift+X)
-and the category reappears</td></tr>
+and the category reappears. Inside the drawer the same category
+groups are recreated (with the same one-document flattening), each
+with a &#8617; button to untuck the whole category at once, so
+finding one file among a hub airport's tucked plates is sifting by
+type, not scrolling</td></tr>
 <tr><td><b>x</b></td><td>tuck current item out of the flight flow
 (skipped by j/k and Prev/Next; still in the section's tucked drawer)</td></tr>
 <tr><td><b>Shift+X</b></td><td>untuck all items in the current section</td></tr>
@@ -308,9 +315,11 @@ const CAT_ORDER=['Airport Diagram','Departures (SID/DP)','Arrivals (STAR)',
 // taxonomy position).  Zero visible hides the category entirely —
 // no empty header; its documents wait in the section's tucked
 // drawer, and untucking from there (or Shift+X) brings the category
-// back.  2+ visible gets the full group.  Purely derived from the
-// tucked set — no extra stored state, so tucking down to one
-// flattens, tucking all hides, untucking regroups.
+// back.  2+ visible gets the full group.  The tucked drawer applies
+// the same rule to its tucked counts, recreating the category
+// groups there for sifting.  Purely derived from the tucked set —
+// no extra stored state, so tucking down to one flattens, tucking
+// all hides, untucking regroups.
 function catDisplay(visCount){
   return visCount===0?'hidden':visCount===1?'flat':'group';
 }
@@ -450,7 +459,7 @@ function renderRail(){
                       rerenderKeep(); };
       wrap.appendChild(d);
       if(expanded.has(si)){
-        mine.filter(x=>tucked.has(x.f.server)).forEach(({f,idx})=>{
+        const renderTuckedItem=({f,idx})=>{
           const row=document.createElement('div');
           row.className='row tucked';
           const b=document.createElement('button');
@@ -462,6 +471,34 @@ function renderRail(){
           t.setAttribute('aria-label','Untuck '+f.label);
           t.onclick=()=>untuckItem(idx); row.appendChild(t);
           wrap.appendChild(row);
+        };
+        const tuckedMine=mine.filter(x=>tucked.has(x.f.server));
+        if(!grouped) tuckedMine.forEach(renderTuckedItem);
+        else cats.forEach(cat=>{
+          // The drawer recreates the category groups, so sifting
+          // 100+ tucked hub plates for one file is by type, not by
+          // scroll.  Same smart flattening as the active rail:
+          // 1 tucked in a category renders flat, 0 is hidden, 2+
+          // gets a sub-header with an untuck-whole-category button.
+          const inCat=tuckedMine.filter(x=>x.f.cat===cat);
+          const disp=catDisplay(inCat.length);
+          if(disp==='hidden') return;
+          if(disp==='flat'){ renderTuckedItem(inCat[0]); return; }
+          const head=document.createElement('div');
+          head.className='cathead tuckedcat';
+          const name=document.createElement('div');
+          name.className='catname';
+          name.textContent=cat+' ('+inCat.length+' tucked)';
+          head.appendChild(name);
+          const tb=document.createElement('button');
+          tb.className='cattuck';
+          tb.textContent='\u21a9';
+          tb.title='Untuck whole category back into the flight flow';
+          tb.setAttribute('aria-label',
+            'Untuck all '+cat+' in '+sec.title);
+          tb.onclick=()=>tuckCategory(si,cat,true);
+          head.appendChild(tb); wrap.appendChild(head);
+          inCat.forEach(renderTuckedItem);
         });
         const all=document.createElement('button');
         all.className='untuckall';

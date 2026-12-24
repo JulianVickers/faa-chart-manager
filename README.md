@@ -112,7 +112,12 @@ directly in the section — and regroups when another is untucked.
 Tucking a whole category hides its header too (no empty group); the
 documents wait in the section's tucked drawer, and untucking from
 there — per item, "Untuck all", or `Shift+X` — brings the category
-back. A section with everything tucked shows just its header and the
+back. Inside the drawer the same category groups are recreated
+(with the same one-document flattening), each with a ↩ button to
+untuck the whole category at once, so finding one file among a hub
+airport's tucked plates is sifting by type, not scrolling.
+Non-airport sections (sectionals, enroute) keep a flat drawer. A
+section with everything tucked shows just its header and the
 tucked drawer.
 Nothing is auto-tucked: everything loads visible, the pilot curates.
 Dragging a section taller than the screen auto-scrolls the rail at
