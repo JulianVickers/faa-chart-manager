@@ -751,8 +751,19 @@ def main(argv=None):
                  "--supplement")
 
     packet, sections = build_packet(args)
-    server = ThreadingHTTPServer((args.host, args.port),
-                                 make_handler(packet, sections, args))
+
+    class Server(ThreadingHTTPServer):
+        def handle_error(self, request, client_address):
+            # Client navigating away mid-page (broken pipe / reset) is
+            # normal browsing, not a server fault: stay quiet.
+            import sys
+            exc = sys.exc_info()[1]
+            if isinstance(exc, (BrokenPipeError, ConnectionResetError)):
+                return
+            super().handle_error(request, client_address)
+
+    server = Server((args.host, args.port),
+                    make_handler(packet, sections, args))
     n = sum(len(s["items"]) for s in sections)
     print("Kneeboard viewer: %d page(s), %d section(s)%s"
           % (n, len(sections),
