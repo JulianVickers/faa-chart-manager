@@ -8,3 +8,7 @@ kneeboard-packet.pdf
 
 __pycache__/
 *.pyc
+
+# local virtualenv
+.venv/
+venv/
