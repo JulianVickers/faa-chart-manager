@@ -144,10 +144,10 @@ def find_enroute_pdf(target, edition_iso, chart, max_px=6000):
             try:
                 from PIL import Image
             except ImportError:
-                sys.exit("Enroute charts are GeoTIFF; converting them "
-                         "for the packet needs Pillow:\n"
-                         "  pip install Pillow\n"
-                         "(chartsync.py itself is stdlib-only.)")
+                raise RuntimeError(
+                    "Enroute charts are GeoTIFF; converting them needs "
+                    "Pillow:  pip install Pillow  "
+                    "(chartsync.py itself is stdlib-only.)")
             Image.MAX_IMAGE_PIXELS = None  # charts are legitimately huge
             img = Image.open(io.BytesIO(raw))
             img.load()

@@ -276,8 +276,8 @@ def make_handler(packet, sections, args):
         def log_message(self, fmt, *a):  # keep the terminal quiet
             pass
 
-        def send_bytes(self, body, ctype):
-            self.send_response(200)
+        def send_bytes(self, body, ctype, status=200):
+            self.send_response(status)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
@@ -297,14 +297,19 @@ def make_handler(packet, sections, args):
                 except (ValueError, IndexError):
                     return self.send_error(404)
                 if idx not in cache:
-                    if item["kind"] == "enroute":
-                        buf = kb.find_enroute_pdf(args.target, item["edition"],
-                                                  item["chart"],
-                                                  args.enroute_max_px)
-                        cache[idx] = buf.read()
-                    else:
-                        with open(item["src"], "rb") as f:
-                            cache[idx] = f.read()
+                    try:
+                        if item["kind"] == "enroute":
+                            buf = kb.find_enroute_pdf(
+                                args.target, item["edition"],
+                                item["chart"], args.enroute_max_px)
+                            cache[idx] = buf.read()
+                        else:
+                            with open(item["src"], "rb") as f:
+                                cache[idx] = f.read()
+                    except Exception as e:  # never drop the connection
+                        return self.send_bytes(
+                            ("Page failed to load: %s" % e).encode(),
+                            "text/plain; charset=utf-8", status=500)
                 return self.send_bytes(cache[idx], "application/pdf")
             return self.send_error(404)
 
