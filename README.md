@@ -1,0 +1,148 @@
+# faa-chart-manager
+
+Keeps a complete, current, verifiable copy of the FAA's United States
+aeronautical charts on local disk (NAS), and builds print-ready
+kneeboard packets from it. Built for actual flight use: provenance and
+currency integrity come first, convenience second.
+
+## What it downloads (whole US, from aeronav.faa.gov)
+
+| Product | Contents | Cycle | Size/edition* |
+|---|---|---|---|
+| `visual` | Sectional, TAC, helicopter, Caribbean, Grand Canyon charts (print PDFs) | 56 days | 95 files, 9.35 GB |
+| `enroute` | IFR enroute low/high/area charts (FAA ZIPs containing chart PDFs) | 56 days | 96 files, 2.33 GB |
+| `dtpp` | Every approach plate, DP, STAR, airport diagram + metafile XML | 28 days | 16,406 files, 3.84 GB |
+| `afd` | Chart Supplements, all volumes (page PDFs + index XML) | 56 days | 3,201 files, 0.49 GB |
+
+\* Measured from FAA directory listings, edition effective 2026-12-24.
+Total ≈ **16 GB per edition set**; the library keeps current + next
+edition, so budget **≈ 32 GB** (less with `--visual-format geotiff`,
+which swaps the 9.35 GB of visual PDFs for ~4.1 GB of GeoTIFF ZIPs —
+better for moving-map apps, worse for printing).
+
+URL patterns (verified live 2026-12-24):
+`visual/MM-DD-YYYY/PDFs/`, `enroute/MM-DD-YYYY/`,
+`d-tpp/YYCC/` (+ `xml_data/d-TPP_Metafile.xml`), `afd/DDMMMYYYY/`.
+Editions are computed from the FAA cycle anchor 2026-12-24
+(56-day and 28-day steps). The next edition is downloaded as soon as
+the FAA posts it, roughly 20 days before it takes effect, so cycle
+changeover day needs no download at all.
+
+## Integrity model
+
+- `manifest.json` in the library root records, per file: source URL,
+  edition effective/superseded dates, download timestamp, byte size,
+  SHA-256.
+- Downloads land in `<name>.part`, are size-checked against the FAA
+  listing and hashed, then atomically renamed. A crash leaves a
+  `.part` (resumed next run), never a truncated chart.
+- Re-runs are idempotent: files already present at the listed size
+  are skipped.
+- `--check` audits offline: current edition present, complete, every
+  hash matching. Any problem exits nonzero with a loud warning.
+- Kneeboard packets stamp edition dates + generation date + the
+  NOTAM/TFR disclaimer on the cover, and **refuse** to build from an
+  expired edition (`--allow-expired` builds a watermarked
+  ground-study packet instead).
+
+**Known gap:** FAA charting notices / safety alerts that amend charts
+between cycles are *not* fetched. Neither are NOTAMs or TFRs. This
+library is the chart shelf, not a preflight briefing — brief live,
+every flight.
+
+## Usage
+
+```sh
+# See the plan (fetches listings, downloads/writes nothing):
+python3 chartsync.py --target /volume1/charts --dry-run
+
+# First full download (~16 GB; sequential and polite, let it run):
+python3 chartsync.py --target /volume1/charts
+
+# Weekly update (only new editions download; usually a no-op):
+python3 chartsync.py --target /volume1/charts --prune
+
+# Audit before trusting it:
+python3 chartsync.py --target /volume1/charts --check
+
+# Kneeboard packet: Valdosta plates + Atlanta sectional:
+pip install pypdf        # kneeboard only; chartsync is stdlib-only
+python3 kneeboard.py --target /volume1/charts KVLD \
+    --chart Atlanta -o kvld-packet.pdf
+python3 kneeboard.py --target /volume1/charts KVLD KATL \
+    --chart Atlanta --chart Charlotte_TAC --enroute ENR_L19 \
+    -o trip-packet.pdf
+```
+
+`kneeboard.py` includes the airport diagram and all instrument
+procedure plates per airport (takeoff/alternate minima volume books
+excluded), plus any `--chart` visual, `--enroute` chart, or
+`--supplement SE` Chart Supplement volume you name.
+
+## Scheduling on a NAS
+
+**Synology:** Control Panel → Task Scheduler → Create → Scheduled
+Task → User-defined script. User: an account that can write the chart
+share. Schedule: weekly, e.g. Thursday 03:00 (FAA editions take
+effect Thursdays 0901 UTC; the next edition is normally already
+downloaded by then, so this mostly fetches the *following* edition
+when posted). Script:
+
+```sh
+python3 /volume1/scripts/chart-library/chartsync.py \
+  --target /volume1/charts --prune >> /volume1/charts/chartsync.log 2>&1
+python3 /volume1/scripts/chart-library/chartsync.py \
+  --target /volume1/charts --check >> /volume1/charts/chartsync.log 2>&1
+```
+
+Enable "Send run details by email" / notification on abnormal
+termination so a failed `--check` reaches a human.
+
+**Plain cron** (Linux box / Raspberry Pi / the NAS over SSH):
+
+```cron
+0 3 * * 4  python3 /path/chart-library/chartsync.py --target /path/charts --prune && python3 /path/chart-library/chartsync.py --target /path/charts --check
+```
+
+Weekly is enough; daily is harmless (idempotent, listings only).
+Run `--check` on its own schedule too if you want the staleness alarm
+independent of the updater.
+
+## Airport deployment notes
+
+If this graduates to serving pilots at the airport:
+
+- **Read-only for consumers.** Pilots/kiosk get a read-only share or
+  HTTP view of the library; only the scheduled job's account writes.
+  A chart library anyone can edit is a chart library no one can trust.
+- **Name an owner.** One person owns the update cadence and receives
+  the failure notifications. "The NAS does it" is not an owner.
+- **Offline at cycle change:** because the next edition downloads
+  ~20 days early, a NAS outage spanning the effective date is
+  survivable — the new edition is already on disk. The danger window
+  is an outage longer than that, or a first-ever install mid-cycle.
+  `--check` (and the kneeboard refusal) exist to make that state
+  impossible to miss: expired editions announce themselves.
+- **Display the manifest dates** wherever charts are served (edition
+  effective → superseded, last successful sync). If a pilot can't see
+  currency at a glance, the system is not finished.
+- **Charting notices remain a human step** (see Known gap) until
+  someone builds that fetch; post the FAA safety-alerts page next to
+  the kiosk in the meantime.
+
+## Files
+
+- `chartsync.py` — updater/auditor. Python 3.9+, stdlib only.
+- `kneeboard.py` — packet builder. Needs `pypdf`.
+- Library layout: `<target>/<product>/<effective-date>/<files>` plus
+  `<target>/manifest.json`. Chart data is never committed to git.
+
+## Roadmap
+
+- Route-based kneeboard packets: sectional/enroute crops along a route,
+  not just plates by airport.
+- FAA charting notices / safety alerts fetch (currently a documented
+  human step — see Known gap).
+- Longer horizon: this is built to become a module of **AeroCore**, a
+  more capable open flight system. The library/manifest layer is the
+  foundation; packet generation is the first consumer.

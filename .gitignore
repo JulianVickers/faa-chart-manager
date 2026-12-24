@@ -1,0 +1,10 @@
+# Chart data: downloaded library, manifests (local paths/hashes),
+# partial downloads, generated packets — never commit these.
+charts/
+manifest.json
+*.part
+kneeboard-packet.pdf
+*-packet.pdf
+
+__pycache__/
+*.pyc
