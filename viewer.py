@@ -267,7 +267,9 @@ sections into flight order</td></tr>
 (Diagram / Departures / Arrivals / Approaches / Other); the button on a
 category header tucks or untucks the whole category at once, and the
 header itself collapses/expands the list (collapse only hides rail
-rows — j/k still flows through them; tuck is what skips)</td></tr>
+rows — j/k still flows through them; tuck is what skips). A category
+down to one visible document flattens: no header, the document sits
+directly in the section; untuck another and the group returns</td></tr>
 <tr><td><b>x</b></td><td>tuck current item out of the flight flow
 (skipped by j/k and Prev/Next; still in the section's tucked drawer)</td></tr>
 <tr><td><b>Shift+X</b></td><td>untuck all items in the current section</td></tr>
@@ -298,6 +300,13 @@ let tucked=new Set(), expanded=new Set(), collapsedCats=new Set();
 let rotations={};
 const CAT_ORDER=['Airport Diagram','Departures (SID/DP)','Arrivals (STAR)',
                  'Approaches','Other'];
+// Smart flattening: a category with exactly one visible document
+// drops its header level and the document sits at section root (in
+// taxonomy position).  Zero visible keeps the 0/n header so
+// untuck-by-category still works; 2+ visible gets the full group.
+// Purely derived from the tucked set — no extra stored state, so
+// tucking down to one flattens and untucking back to two regroups.
+function catDisplay(visCount){ return visCount===1?'flat':'group'; }
 function itemLabel(it){ return typeof it==='string'?it:it.label; }
 function itemCat(it){ return typeof it==='string'?null:(it.cat||null); }
 const $=id=>document.getElementById(id);
@@ -392,6 +401,11 @@ function renderRail(){
     else cats.forEach(cat=>{
       const inCat=mine.filter(x=>x.f.cat===cat);
       const visCat=inCat.filter(x=>!tucked.has(x.f.server));
+      if(catDisplay(visCat.length)==='flat'){
+        // One visible doc: no header, no collapse, no category
+        // tuck button — the item's own tuck button suffices.
+        renderItem(visCat[0]); return;
+      }
       const key=si+'|'+cat;
       const head=document.createElement('div'); head.className='cathead';
       const name=document.createElement('button');
