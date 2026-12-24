@@ -11,8 +11,8 @@ Give it airport identifiers and/or chart names; it produces one PDF:
 For each airport it includes, from the CURRENT d-TPP edition, the
 airport diagram and every instrument procedure plate (IAP/DP/STAR),
 found via the FAA's own d-TPP metafile XML.  --chart adds a visual
-(sectional/TAC) PDF by name; --enroute adds an enroute chart ZIP's
-PDF by name (e.g. ENR_L19); --supplement adds Chart Supplement pages
+(sectional/TAC) PDF by name; --enroute adds an enroute chart (FAA GeoTIFF ZIP,
+converted to a PDF page) by name (e.g. ENR_L19); --supplement adds Chart Supplement pages
 by volume prefix (e.g. SE).
 
 Currency integrity (these packets may be flown with):
@@ -25,8 +25,8 @@ Currency integrity (these packets may be flown with):
   * It reads edition dates from the library manifest, never from
     file timestamps.
 
-Dependency: pypdf (pip install pypdf) — the only non-stdlib piece in
-the chart library, used solely to merge PDFs and stamp the cover.
+Dependencies: pypdf (merge PDFs, stamp cover) and Pillow (convert
+enroute GeoTIFF to PDF) — kneeboard only; chartsync.py is stdlib-only.
 Without it the tool says so and exits; it never fakes a packet.
 """
 
@@ -116,8 +116,15 @@ def find_visual(target, edition_iso, chart):
              "Atlanta, Charlotte_TAC, Miami_TAC)." % (chart, edition_iso))
 
 
-def find_enroute_pdf(target, edition_iso, chart):
-    """Extract the PDF inside an enroute ZIP to a temp bytes buffer."""
+def find_enroute_pdf(target, edition_iso, chart, max_px=6000):
+    """Enroute chart as a PDF buffer.
+
+    The FAA ships digital enroute charts as ZIPs containing a
+    GeoTIFF (.tif) — there is no official PDF edition.  Convert the
+    TIF to a one-page PDF with Pillow, capping the long edge at
+    max_px (print-readable, packet stays a sane size).  A PDF member,
+    if the FAA ever adds one, is used as-is.
+    """
     edition_dir = os.path.join(target, "enroute", edition_iso)
     wanted = chart.lower()
     for name in sorted(os.listdir(edition_dir)):
@@ -126,10 +133,32 @@ def find_enroute_pdf(target, edition_iso, chart):
             with zipfile.ZipFile(os.path.join(edition_dir, name)) as z:
                 pdfs = [n for n in z.namelist()
                         if n.lower().endswith(".pdf")]
-                if not pdfs:
-                    sys.exit("%s contains no PDF (contents: %s)"
+                if pdfs:
+                    return io.BytesIO(z.read(pdfs[0]))
+                tifs = [n for n in z.namelist()
+                        if n.lower().endswith((".tif", ".tiff"))]
+                if not tifs:
+                    sys.exit("%s contains no PDF or TIF (contents: %s)"
                              % (name, z.namelist()))
-                return io.BytesIO(z.read(pdfs[0]))
+                raw = z.read(tifs[0])
+            try:
+                from PIL import Image
+            except ImportError:
+                sys.exit("Enroute charts are GeoTIFF; converting them "
+                         "for the packet needs Pillow:\n"
+                         "  pip install Pillow\n"
+                         "(chartsync.py itself is stdlib-only.)")
+            Image.MAX_IMAGE_PIXELS = None  # charts are legitimately huge
+            img = Image.open(io.BytesIO(raw))
+            img.load()
+            if img.mode not in ("RGB", "L"):
+                img = img.convert("RGB")
+            if max(img.size) > max_px:
+                img.thumbnail((max_px, max_px), Image.LANCZOS)
+            buf = io.BytesIO()
+            img.save(buf, "PDF", resolution=200.0)
+            buf.seek(0)
+            return buf
     sys.exit("Enroute chart %r not in edition %s (names look like "
              "ENR_L19, ENR_H05, ENR_A01)." % (chart, edition_iso))
 
@@ -181,6 +210,9 @@ def main(argv=None):
     ap.add_argument("--allow-expired", action="store_true",
                     help="build anyway from expired editions, watermarked "
                          "EXPIRED on every page (ground study only)")
+    ap.add_argument("--enroute-max-px", type=int, default=6000,
+                    help="cap enroute chart long edge in pixels "
+                         "(default 6000)")
     ap.add_argument("--today", default=None, help="testing: YYYY-MM-DD")
     args = ap.parse_args(argv)
     if not (args.airports or args.chart or args.enroute or args.supplement):
@@ -247,7 +279,7 @@ def main(argv=None):
         iso, _ = editions["enroute"]
         for chart in args.enroute:
             contents.append("Enroute: %s" % chart)
-            sources.append((chart, find_enroute_pdf(args.target, iso, chart)))
+            sources.append((chart, find_enroute_pdf(args.target, iso, chart, args.enroute_max_px)))
     if args.supplement:
         iso, _ = editions["afd"]
         edition_dir = os.path.join(args.target, "afd", iso)

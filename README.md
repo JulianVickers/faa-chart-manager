@@ -10,7 +10,7 @@ currency integrity come first, convenience second.
 | Product | Contents | Cycle | Size/edition* |
 |---|---|---|---|
 | `visual` | Sectional, TAC, helicopter, Caribbean, Grand Canyon charts (print PDFs) | 56 days | 95 files, 9.35 GB |
-| `enroute` | IFR enroute low/high/area charts (FAA ZIPs containing chart PDFs) | 56 days | 96 files, 2.33 GB |
+| `enroute` | IFR enroute low/high/area charts (FAA ZIPs containing GeoTIFF charts) | 56 days | 96 files, 2.33 GB |
 | `dtpp` | Every approach plate, DP, STAR, airport diagram + metafile XML | 28 days | 16,406 files, 3.84 GB |
 | `afd` | Chart Supplements, all volumes (page PDFs + index XML) | 56 days | 3,201 files, 0.49 GB |
 
@@ -66,7 +66,7 @@ python3 chartsync.py --target /volume1/charts --prune
 python3 chartsync.py --target /volume1/charts --check
 
 # Kneeboard packet: Valdosta plates + Atlanta sectional:
-pip install pypdf        # kneeboard only; chartsync is stdlib-only
+pip install pypdf Pillow  # kneeboard only; chartsync is stdlib-only
 python3 kneeboard.py --target /volume1/charts KVLD \
     --chart Atlanta -o kvld-packet.pdf
 python3 kneeboard.py --target /volume1/charts KVLD KATL \
@@ -133,7 +133,7 @@ If this graduates to serving pilots at the airport:
 ## Files
 
 - `chartsync.py` — updater/auditor. Python 3.9+, stdlib only.
-- `kneeboard.py` — packet builder. Needs `pypdf`.
+- `kneeboard.py` — packet builder. Needs `pypdf` + `Pillow` (enroute GeoTIFF conversion).
 - Library layout: `<target>/<product>/<effective-date>/<files>` plus
   `<target>/manifest.json`. Chart data is never committed to git.
 
