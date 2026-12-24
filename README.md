@@ -109,6 +109,11 @@ still flows through), and a tuck/untuck-whole-category button, so a
 115-plate hub airport is ~5 taps to curate instead of 110. A category
 down to one visible document flattens — no header, the document sits
 directly in the section — and regroups when another is untucked.
+Tucking a whole category hides its header too (no empty group); the
+documents wait in the section's tucked drawer, and untucking from
+there — per item, "Untuck all", or `Shift+X` — brings the category
+back. A section with everything tucked shows just its header and the
+tucked drawer.
 Nothing is auto-tucked: everything loads visible, the pilot curates.
 Dragging a section taller than the screen auto-scrolls the rail at
 its edges and only reorders past the target's midpoint (no jitter);
