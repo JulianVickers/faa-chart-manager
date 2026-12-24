@@ -111,6 +111,13 @@ is auto-tucked: everything loads visible, the pilot curates.
 Dragging a section taller than the screen auto-scrolls the rail at
 its edges and only reorders past the target's midpoint (no jitter);
 `Shift+J`/`Shift+K` is the reliable path for tall sections.
+Many SID/STAR/diagram plates are landscape: the **⟳ Rotate** button
+(or `r`) rotates the current page in 90° steps, fit to the pane with
+no clipping, and the orientation is remembered per page in the same
+localStorage record — flip away and back and it stays turned.
+`Shift+R` resets a page to 0°. Rotation is manual only, never
+auto-applied, and composes with `+`/`-` zoom (zoom reloads the PDF
+view, rotation is kept).
 
 ```sh
 python3 viewer.py --target /volume1/work/aviation/charts KVLD KATL \

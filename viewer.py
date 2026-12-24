@@ -24,7 +24,10 @@ Keyboard-first (laptop beside the sim, one hand on the yoke):
                     Departures / Arrivals / Approaches / Other — with
                     per-category tuck/untuck and collapse)
   Shift+X           untuck all items in the current section
-  + / -             zoom (browser PDF viewer zoom)
+  r                 rotate current page 90 degrees (many SID/STAR/
+                    diagram plates are landscape); remembered per page
+  Shift+R           reset current page rotation to 0
+  + / -             zoom (browser PDF viewer zoom; rotation is kept)
   f                 fullscreen
   ?                 help
 
@@ -213,8 +216,12 @@ PAGE = """<!DOCTYPE html>
                    font-size:1.1em; color:#aeb9c9; flex:none; }
   #rail .untuckall { width:100%; margin:.25em 0; min-height:44px;
                      color:#ffd166; font-size:.95em; }
-  #stage { flex:1; position:relative; background:#05070a; }
-  #stage iframe { width:100%; height:100%; border:0; }
+  #stage { flex:1; position:relative; background:#05070a; overflow:hidden; }
+  /* Rotation wrapper: JS sizes it to the pane (dimensions swapped at
+     90/270) and centers it, then rotate+scale fits it to the pane
+     with no clipping.  The watermark stays outside, always upright. */
+  #rotwrap { position:absolute; left:50%; top:50%; }
+  #rotwrap iframe { width:100%; height:100%; border:0; display:block; }
   #wm { position:absolute; inset:0; display:none; place-items:center;
         pointer-events:none; }
   #wm span { font-size:15vw; font-weight:900; color:rgba(230,57,70,.28);
@@ -224,6 +231,7 @@ PAGE = """<!DOCTYPE html>
          background:#131926; border-top:1px solid #26314a; }
   #bar .nav { flex:1; font-size:1.25em; min-height:60px; }
   #pos { color:#aeb9c9; min-width:9em; text-align:center; }
+  #rotate { min-height:60px; min-width:7.5em; font-size:1.1em; }
   .overlay { position:fixed; inset:0; background:rgba(4,6,10,.88);
              display:none; place-items:center; z-index:9; }
   .overlay.open { display:grid; }
@@ -236,12 +244,14 @@ PAGE = """<!DOCTYPE html>
 <div id="strip"></div>
 <div id="main">
   <nav id="rail" aria-label="Packet index"></nav>
-  <div id="stage"><iframe id="view" title="Chart page"></iframe>
+  <div id="stage"><div id="rotwrap"><iframe id="view"
+    title="Chart page"></iframe></div>
     <div id="wm"><span>EXPIRED</span></div></div>
 </div>
 <div id="bar">
   <button class="nav" id="prev">&#9664; Prev</button>
   <div id="pos"></div>
+  <button id="rotate" title="Rotate page 90&deg; (r); Shift+R resets">&#10227; Rotate</button>
   <button class="nav" id="next">Next &#9654;</button>
 </div>
 <div class="overlay" id="help"><div class="card"><h2>Keys</h2><table>
@@ -261,7 +271,13 @@ rows — j/k still flows through them; tuck is what skips)</td></tr>
 <tr><td><b>x</b></td><td>tuck current item out of the flight flow
 (skipped by j/k and Prev/Next; still in the section's tucked drawer)</td></tr>
 <tr><td><b>Shift+X</b></td><td>untuck all items in the current section</td></tr>
-<tr><td><b>+ / -</b></td><td>zoom</td></tr>
+<tr><td><b>r</b> / <b>&#10227; Rotate</b></td><td>rotate current page
+90&deg; (0&rarr;90&rarr;180&rarr;270) for landscape plates; remembered
+per page, so flipping away and back keeps orientation. Never
+auto-rotates — the pilot decides</td></tr>
+<tr><td><b>Shift+R</b></td><td>reset current page rotation to 0&deg;</td></tr>
+<tr><td><b>+ / -</b></td><td>zoom (reloads the PDF view; rotation is
+kept — the two compose)</td></tr>
 <tr><td><b>f</b></td><td>fullscreen</td></tr>
 <tr><td><b>?</b></td><td>this help</td></tr></table>
 <p style="margin-top:.8em"><button onclick="toggle('help')">Close</button></p>
@@ -276,6 +292,10 @@ let packet=null, flat=[], cur=0, zoom=100, order=[], storeKey=null;
 // They stay loaded and viewable (per-section drawer), but j/k and
 // Prev/Next skip them. Nothing is removed — tucking is reversible.
 let tucked=new Set(), expanded=new Set(), collapsedCats=new Set();
+// Per-page rotation in degrees, keyed by server page index.  Manual
+// only — landscape plates are never auto-rotated; the pilot decides,
+// and the choice is remembered for that page in this packet.
+let rotations={};
 const CAT_ORDER=['Airport Diagram','Departures (SID/DP)','Arrivals (STAR)',
                  'Approaches','Other'];
 function itemLabel(it){ return typeof it==='string'?it:it.label; }
@@ -291,12 +311,14 @@ function signature(){
 }
 function saveOrder(){
   try{ localStorage.setItem(storeKey, JSON.stringify(
-    {order, tucked:[...tucked], collapsedCats:[...collapsedCats]}));
+    {order, tucked:[...tucked], collapsedCats:[...collapsedCats],
+     rotations}));
   }catch(e){}
 }
 function loadOrder(){
   order = packet.sections.map((_,i)=>i);
   tucked = new Set();
+  rotations = {};
   const total = packet.sections.reduce((n,s)=>n+s.items.length,0);
   try{
     const saved = JSON.parse(localStorage.getItem(storeKey)||'null');
@@ -312,6 +334,12 @@ function loadOrder(){
     if(saved && Array.isArray(saved.collapsedCats))
       collapsedCats = new Set(saved.collapsedCats.filter(
         c=>typeof c==='string'));
+    if(saved && saved.rotations && typeof saved.rotations==='object')
+      for(const [k,v] of Object.entries(saved.rotations)){
+        const idx=+k;
+        if(Number.isInteger(idx) && idx>=0 && idx<total &&
+           [90,180,270].includes(v)) rotations[idx]=v;
+      }
   }catch(e){}
 }
 function orderedFlat(){
@@ -574,6 +602,35 @@ async function load(){
   const first=flat.findIndex(f=>!tucked.has(f.server));
   show(first<0?0:first);
 }
+function pageRotation(){
+  return flat.length ? (rotations[flat[cur].server]||0) : 0;
+}
+function applyRotation(){
+  // Fit-to-pane: at 90/270 the wrapper takes the pane's dimensions
+  // swapped, so its rotated bounding box is exactly the pane — the
+  // page fills it, aspect preserved, nothing clipped.  The scale
+  // term is computed from the pane so any future wrapper sizing
+  // still fits; today it evaluates to 1.
+  const stage=$('stage'), wrap=$('rotwrap');
+  const W=stage.clientWidth, H=stage.clientHeight;
+  if(!W||!H) return;
+  const deg=pageRotation(), odd=(deg%180!==0);
+  const w=odd?H:W, h=odd?W:H;
+  const bw=odd?h:w, bh=odd?w:h;   // rotated bounding box
+  const s=Math.min(W/bw, H/bh);
+  wrap.style.width=w+'px'; wrap.style.height=h+'px';
+  wrap.style.transform='translate(-50%,-50%) rotate('+deg+'deg) '+
+    'scale('+s+')';
+  $('rotate').innerHTML='\u27f3 Rotate'+(deg?' '+deg+'\u00b0':'');
+}
+function rotatePage(reset){
+  if(!flat.length) return;
+  const server=flat[cur].server;
+  const deg=reset?0:((rotations[server]||0)+90)%360;
+  if(deg) rotations[server]=deg; else delete rotations[server];
+  saveOrder(); applyRotation();
+}
+window.addEventListener('resize', applyRotation);
 function show(i, keepView){
   if(!flat.length) return;
   cur=Math.max(0,Math.min(flat.length-1,i));
@@ -582,6 +639,7 @@ function show(i, keepView){
     el.scrollIntoView({block:'nearest'}); }
   const src='/page/'+flat[cur].server+'#zoom='+zoom+'&toolbar=0&navpanes=0';
   if(!keepView || !$('view').src.endsWith(src)) $('view').src=src;
+  applyRotation();
   const visible=flat.filter(f=>!tucked.has(f.server));
   $('pos').textContent = tucked.has(flat[cur].server)
     ? 'tucked — '+flat[cur].label
@@ -593,6 +651,8 @@ document.addEventListener('keydown',e=>{
   else if(e.key==='K'||e.key==='[') moveSection(flat[cur].sec, -1);
   else if(e.key==='j'||e.key==='ArrowDown'||e.key==='ArrowRight') step(1);
   else if(e.key==='k'||e.key==='ArrowUp'||e.key==='ArrowLeft') step(-1);
+  else if(e.key==='r') rotatePage(false);
+  else if(e.key==='R') rotatePage(true);
   else if(e.key==='x') tuckItem(cur);
   else if(e.key==='X') untuckSection(flat[cur].sec);
   else if(e.key==='0') resetOrder();
@@ -611,6 +671,7 @@ document.addEventListener('keydown',e=>{
   else if(e.key==='Escape'){ $('help').classList.remove('open');
                              $('disc').classList.remove('open'); }
 });
+$('rotate').onclick=()=>rotatePage(false);
 $('next').onclick=()=>step(1);
 $('prev').onclick=()=>step(-1);
 load();
