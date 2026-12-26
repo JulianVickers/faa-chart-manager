@@ -90,16 +90,28 @@ be in flight order just because of argument order (a third airport
 might be a fuel stop): drag a section header (☰) to rearrange the
 groups manually, or `Shift+J`/`Shift+K` (`[`/`]`) to move the current
 section; badges renumber live, `1..9` jumps in the current order,
-`0` (or the rail button) resets to command order. Your order is
-remembered in the browser (localStorage) for the same packet.
+`0` (or the rail button) resets section order to command order.
+Items rearrange too: drag an item's ☰ grip, or `Alt+J`/`Alt+K` for
+the current item, to reorder **within its group** (category for
+airport plates, section otherwise — items never cross group lines);
+`Alt+0` resets item order only. Your orders are remembered in the
+browser (localStorage) for the same packet.
+
+Visited pages stay alive in a hidden pool, so flipping away from a
+sectional or enroute chart and back restores the exact zoom and pan
+you left — set the chart up once, then flip freely. Sectional and
+enroute pages are pinned (never evicted); other pages are LRU-capped
+to bound memory. `+`/`-` zoom is remembered per page.
 
 All applicable charts load per airport — nothing is pre-filtered —
 but any item can be **tucked** out of the flight flow (⤵ button on
-the item, or `x` for the current page): tucked items collapse into a
-per-section "tucked (n)" drawer, are skipped by `j`/`k` and
-Prev/Next, and stay one tap away in the drawer for viewing or
-untucking (↩ per item, "Untuck all", or `Shift+X` for the current
-section). Section headers show visible/total counts when items are
+the item, or `x` for the current page): tucked items are skipped by
+`j`/`k` and Prev/Next, and wait in **one tucked area at the bottom
+of the rail** for viewing or untucking (↩ per item or category,
+"Untuck all" per section, or `Shift+X` for the current section).
+The sidebar is ruthless: any group or section with nothing visible
+leaves the main rail entirely, and section numbering / `1..9` count
+visible sections only. Section headers show visible/total counts when items are
 tucked. Tucks persist in localStorage with the section order, keyed
 to the same packet. Airport plates group by category from the FAA
 metafile `chart_code` — Airport Diagram (APD), Departures (DP),
@@ -110,15 +122,13 @@ still flows through), and a tuck/untuck-whole-category button, so a
 down to one visible document flattens — no header, the document sits
 directly in the section — and regroups when another is untucked.
 Tucking a whole category hides its header too (no empty group); the
-documents wait in the section's tucked drawer, and untucking from
-there — per item, "Untuck all", or `Shift+X` — brings the category
-back. Inside the drawer the same category groups are recreated
-(with the same one-document flattening), each with a ↩ button to
-untuck the whole category at once, so finding one file among a hub
-airport's tucked plates is sifting by type, not scrolling.
-Non-airport sections (sectionals, enroute) keep a flat drawer. A
-section with everything tucked shows just its header and the
-tucked drawer.
+documents wait in the tucked area, and untucking from there — per
+item, per category, "Untuck all", or `Shift+X` — brings the
+category back. The tucked area recreates the full structure —
+section, then category, then items (with the same one-document
+flattening) — so finding one file among a hub airport's tucked
+plates is sifting by type, not scrolling. Items can be drag-ordered
+inside the tucked area too, before untucking them.
 Nothing is auto-tucked: everything loads visible, the pilot curates.
 Dragging a section taller than the screen auto-scrolls the rail at
 its edges and only reorders past the target's midpoint (no jitter);
@@ -128,8 +138,9 @@ Many SID/STAR/diagram plates are landscape: the **⟳ Rotate** button
 no clipping, and the orientation is remembered per page in the same
 localStorage record — flip away and back and it stays turned.
 `Shift+R` resets a page to 0°. Rotation is manual only, never
-auto-applied, and composes with `+`/`-` zoom (zoom reloads the PDF
-view, rotation is kept).
+auto-applied, and composes with `+`/`-` zoom (changing zoom reloads
+that page's PDF view; merely returning to a page never does, and
+rotation is kept).
 
 ```sh
 python3 viewer.py --target /volume1/work/aviation/charts KVLD KATL \

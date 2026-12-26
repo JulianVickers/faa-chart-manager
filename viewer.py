@@ -15,22 +15,36 @@ than a glance away.
 
 Keyboard-first (laptop beside the sim, one hand on the yoke):
   j / k or arrows   next / previous page
-  1..9              jump to section (current order)
+  1..9              jump to visible section (current order)
   Shift+J / Shift+K move current section down / up ([ ] too)
   drag section head rearrange sections into flight order
   0                 reset section order to command order
+  drag item grip    rearrange items within their group (category for
+                    airport plates, section otherwise)
+  Alt+J / Alt+K     move current item down / up within its group
+  Alt+0             reset item order (0 alone resets sections only)
   x                 tuck current item out of the flight flow
                     (airport plates group by category — Diagram /
                     Departures / Arrivals / Approaches / Other — with
-                    per-category tuck/untuck and collapse; the tucked
-                    drawer recreates the same groups for sifting)
+                    per-category tuck/untuck and collapse; sections
+                    and groups with nothing visible leave the rail
+                    entirely, and one tucked area at the bottom
+                    recreates section -> category -> items for
+                    sifting and untucking)
   Shift+X           untuck all items in the current section
   r                 rotate current page 90 degrees (many SID/STAR/
                     diagram plates are landscape); remembered per page
   Shift+R           reset current page rotation to 0
-  + / -             zoom (browser PDF viewer zoom; rotation is kept)
+  + / -             zoom, remembered per page (browser PDF viewer
+                    zoom; rotation is kept)
   f                 fullscreen
   ?                 help
+
+Visited pages stay alive in a hidden pool, so flipping away from a
+sectional/enroute chart and back restores the exact zoom and pan
+the pilot left — no re-finding your place mid-flight.  Sectional
+and enroute pages are pinned (never evicted); other pages are
+LRU-capped to bound memory.
 
 Touch targets are sized for the future tablet version.  No external
 dependencies in the page itself — it works offline on a LAN/NAS.
@@ -112,6 +126,7 @@ def build_packet(args):
             sections.append({
                 "title": ident.upper(),
                 "items": [{"label": chart_name or pdf, "kind": "pdf",
+                           "pkind": "plate",
                            "cat": CATEGORIES.get(code, "Other"),
                            "src": os.path.join(edition_dir, pdf)}
                           for pdf, chart_name, code in plates],
@@ -120,7 +135,7 @@ def build_packet(args):
         iso, _ = editions["visual"]
         sections.append({
             "title": "Sectional / TAC",
-            "items": [{"label": c, "kind": "pdf",
+            "items": [{"label": c, "kind": "pdf", "pkind": "sectional",
                        "src": kb.find_visual(args.target, iso, c)}
                       for c in args.chart],
         })
@@ -128,7 +143,8 @@ def build_packet(args):
         iso, _ = editions["enroute"]
         sections.append({
             "title": "Enroute",
-            "items": [{"label": c, "kind": "enroute", "chart": c,
+            "items": [{"label": c, "kind": "enroute", "pkind": "enroute",
+                       "chart": c,
                        "edition": iso} for c in args.enroute],
         })
     if args.supplement:
@@ -144,6 +160,7 @@ def build_packet(args):
             sections.append({
                 "title": "Supplement %s" % prefix.upper(),
                 "items": [{"label": p, "kind": "pdf",
+                           "pkind": "supplement",
                            "src": os.path.join(edition_dir, p)}
                           for p in pages],
             })
@@ -157,7 +174,12 @@ def build_packet(args):
         "disclaimer": kb.DISCLAIMER,
         "sections": [{"title": s["title"],
                       "items": [{"label": i["label"],
-                                 "cat": i.get("cat")} for i in s["items"]]}
+                                 "cat": i.get("cat"),
+                                 # Client pins sectional/enroute pages
+                                 # in its keep-alive pool (view state
+                                 # must survive flipping away/back).
+                                 "kind": i.get("pkind", "plate")}
+                                for i in s["items"]]}
                      for s in sections],
     }
     return packet, sections
@@ -194,18 +216,33 @@ PAGE = """<!DOCTYPE html>
                    -webkit-user-select:none; display:inline-block;
                    padding:.35em .45em; margin:-.35em 0; color:#aeb9c9; }
   #rail h2 .grip:active { cursor:grabbing; }
-  #resetorder { width:100%; margin-top:1em; min-height:44px; }
+  #resetorder, #resetitems { width:100%; margin-top:.5em; min-height:44px; }
+  #resetorder { margin-top:1em; }
   #rail .item { display:block; width:100%; text-align:left; margin:.25em 0;
                 padding:.7em .8em; min-height:52px; font-size:1.02em; }
   #rail .item.active { background:#2a9d8f; color:#06231f; font-weight:700;
                        border-color:#2a9d8f; }
   #rail .row { display:flex; gap:.3em; align-items:stretch; }
   #rail .row .item { flex:1; min-width:0; }
+  #rail .row.dragging { opacity:.45; outline:2px dashed #ffd166;
+                        border-radius:8px; }
+  #rail .igrip { width:44px; min-height:52px; margin:.25em 0; padding:0;
+                 font-size:1em; color:#aeb9c9; flex:none; cursor:grab;
+                 touch-action:none; user-select:none;
+                 -webkit-user-select:none; }
+  #rail .igrip:active { cursor:grabbing; }
   #rail .tuckbtn { width:52px; min-height:52px; margin:.25em 0; padding:0;
                    font-size:1.15em; color:#aeb9c9; flex:none; }
-  #rail .drawer { width:100%; margin:.35em 0 .25em; min-height:48px;
+  /* One global tucked area at the rail's bottom: the main rail above
+     it holds only sections/groups with visible items. */
+  #tuckedarea { margin-top:1.1em; border-top:1px dashed #3a4a66;
+                padding-top:.6em; }
+  #tuckedarea .drawer { width:100%; margin:.25em 0; min-height:48px;
                   text-align:left; color:#aeb9c9; border-style:dashed;
                   font-size:.95em; }
+  #tuckedarea h3 { font-size:.9em; text-transform:uppercase;
+                   letter-spacing:.1em; color:#aeb9c9;
+                   margin:.9em .3em .3em; }
   #rail .tucked .item { opacity:.55; font-size:.95em; }
   #rail .tuckedcat .catname { opacity:.75; display:flex;
                    align-items:center; }
@@ -220,13 +257,20 @@ PAGE = """<!DOCTYPE html>
   #rail .untuckall { width:100%; margin:.25em 0; min-height:44px;
                      color:#ffd166; font-size:.95em; }
   #stage { flex:1; position:relative; background:#05070a; overflow:hidden; }
+  /* Keep-alive pool: every visited page keeps its own iframe, hidden
+     with visibility (NOT display:none, which can tear down the PDF
+     plugin and its zoom/pan state).  Flipping back to a sectional
+     shows the exact view the pilot left. */
+  .pagewrap { position:absolute; inset:0; visibility:hidden;
+              pointer-events:none; }
+  .pagewrap.current { visibility:visible; pointer-events:auto; z-index:1; }
   /* Rotation wrapper: JS sizes it to the pane (dimensions swapped at
      90/270) and centers it, then rotate+scale fits it to the pane
      with no clipping.  The watermark stays outside, always upright. */
-  #rotwrap { position:absolute; left:50%; top:50%; }
-  #rotwrap iframe { width:100%; height:100%; border:0; display:block; }
+  .rotwrap { position:absolute; left:50%; top:50%; }
+  .rotwrap iframe { width:100%; height:100%; border:0; display:block; }
   #wm { position:absolute; inset:0; display:none; place-items:center;
-        pointer-events:none; }
+        pointer-events:none; z-index:2; }
   #wm span { font-size:15vw; font-weight:900; color:rgba(230,57,70,.28);
              transform:rotate(-24deg); letter-spacing:.1em; }
   body.expired #wm { display:grid; }
@@ -247,8 +291,7 @@ PAGE = """<!DOCTYPE html>
 <div id="strip"></div>
 <div id="main">
   <nav id="rail" aria-label="Packet index"></nav>
-  <div id="stage"><div id="rotwrap"><iframe id="view"
-    title="Chart page"></iframe></div>
+  <div id="stage"><div id="pool"></div>
     <div id="wm"><span>EXPIRED</span></div></div>
 </div>
 <div id="bar">
@@ -259,37 +302,53 @@ PAGE = """<!DOCTYPE html>
 </div>
 <div class="overlay" id="help"><div class="card"><h2>Keys</h2><table>
 <tr><td><b>j / k</b> or arrows</td><td>next / previous page</td></tr>
-<tr><td><b>1..9</b></td><td>jump to section (current order)</td></tr>
+<tr><td><b>1..9</b></td><td>jump to visible section (current order;
+a section with everything tucked leaves the rail and its number
+goes to the next visible section)</td></tr>
 <tr><td><b>Shift+J / Shift+K</b></td><td><b>move current section down /
 up</b> ([ and ] too) — the reliable path for a section taller than
 the screen, where dragging is awkward</td></tr>
 <tr><td><b>drag &#9776;</b></td><td>drag a section header to rearrange
 sections into flight order</td></tr>
-<tr><td><b>0</b></td><td>reset section order to command order</td></tr>
+<tr><td><b>0</b></td><td>reset <b>section</b> order to command order
+(item order is Alt+0)</td></tr>
+<tr><td><b>drag item &#9776;</b></td><td>drag an item's grip to
+rearrange items <b>within their group</b> — within the category for
+airport plates, within the section otherwise. Works in the tucked
+area too, so you can order plates before untucking them. Item order
+is remembered per packet</td></tr>
+<tr><td><b>Alt+J / Alt+K</b></td><td>move current item down / up
+within its group (Shift+J/K moves the whole section)</td></tr>
+<tr><td><b>Alt+0</b></td><td>reset item order to chart order
+(section order untouched)</td></tr>
 <tr><td><b>category &#2935;</b></td><td>airport plates group by category
 (Diagram / Departures / Arrivals / Approaches / Other); the button on a
-category header tucks or untucks the whole category at once, and the
-header itself collapses/expands the list (collapse only hides rail
-rows — j/k still flows through them; tuck is what skips). A category
-down to one visible document flattens: no header, the document sits
-directly in the section; untuck another and the group returns. Tuck
-the whole category and its header disappears too — the documents wait
-in the section's tucked drawer below; untuck from there (or Shift+X)
-and the category reappears. Inside the drawer the same category
-groups are recreated (with the same one-document flattening), each
-with a &#8617; button to untuck the whole category at once, so
-finding one file among a hub airport's tucked plates is sifting by
-type, not scrolling</td></tr>
+category header tucks the whole category at once, and the header
+itself collapses/expands the list (collapse only hides rail rows —
+j/k still flows through them; tuck is what skips). A category down
+to one visible document flattens: no header, the document sits
+directly in the section; untuck another and the group returns. The
+sidebar is ruthless: any group or section with nothing visible
+disappears from the main rail entirely. Everything tucked waits in
+<b>one tucked area at the bottom</b>, which recreates the full
+structure — section, then category, then items, with the same
+one-document flattening — each level with a &#8617; button to untuck
+that item, category, or whole section at once</td></tr>
 <tr><td><b>x</b></td><td>tuck current item out of the flight flow
-(skipped by j/k and Prev/Next; still in the section's tucked drawer)</td></tr>
-<tr><td><b>Shift+X</b></td><td>untuck all items in the current section</td></tr>
+(skipped by j/k and Prev/Next; still in the tucked area below)</td></tr>
+<tr><td><b>Shift+X</b></td><td>untuck all items in the current section
+(works even while viewing a tucked page whose section has left the
+rail)</td></tr>
 <tr><td><b>r</b> / <b>&#10227; Rotate</b></td><td>rotate current page
 90&deg; (0&rarr;90&rarr;180&rarr;270) for landscape plates; remembered
 per page, so flipping away and back keeps orientation. Never
 auto-rotates — the pilot decides</td></tr>
 <tr><td><b>Shift+R</b></td><td>reset current page rotation to 0&deg;</td></tr>
-<tr><td><b>+ / -</b></td><td>zoom (reloads the PDF view; rotation is
-kept — the two compose)</td></tr>
+<tr><td><b>+ / -</b></td><td>zoom, remembered <b>per page</b>. Visited
+pages stay alive hidden, so flipping away from a sectional or
+enroute chart and back restores your exact zoom and pan — set the
+chart up once, then flip freely. (Changing zoom itself reloads that
+page's view; returning to it does not.)</td></tr>
 <tr><td><b>f</b></td><td>fullscreen</td></tr>
 <tr><td><b>?</b></td><td>this help</td></tr></table>
 <p style="margin-top:.8em"><button onclick="toggle('help')">Close</button></p>
@@ -299,32 +358,59 @@ kept — the two compose)</td></tr>
 <p style="margin-top:.8em"><button onclick="toggle('disc')">Close</button></p>
 </div></div>
 <script>
-let packet=null, flat=[], cur=0, zoom=100, order=[], storeKey=null;
+let packet=null, flat=[], cur=0, order=[], storeKey=null;
 // Tucked items: server page indices folded out of the flight flow.
-// They stay loaded and viewable (per-section drawer), but j/k and
-// Prev/Next skip them. Nothing is removed — tucking is reversible.
-let tucked=new Set(), expanded=new Set(), collapsedCats=new Set();
+// They stay loaded and viewable (one tucked area at the rail's
+// bottom), but j/k and Prev/Next skip them. Nothing is removed —
+// tucking is reversible.  Sections/groups with zero visible items
+// leave the main rail entirely.
+let tucked=new Set(), tuckedOpen=false, collapsedCats=new Set();
 // Per-page rotation in degrees, keyed by server page index.  Manual
 // only — landscape plates are never auto-rotated; the pilot decides,
 // and the choice is remembered for that page in this packet.
 let rotations={};
+// Per-page zoom percent (+/- keys), keyed by server page index, so
+// returning to a page restores its zoom instead of a global one.
+let zooms={};
+// Pilot item order within each group, keyed 'sectionIdx|category'
+// (category '' for ungrouped sections): arrays of server page
+// indices.  Absent group = chart order.  Persisted per packet.
+let itemOrder={};
+// Keep-alive page pool: server index -> {wrap, rot, iframe, pinned,
+// lastUsed}.  A visited page's iframe is hidden, never reloaded, so
+// the native PDF viewer's zoom/pan survives flipping away and back
+// (the cross-country sim lesson: re-finding your place on the
+// sectional cost more cockpit time than the chart was worth).
+// Sectional/enroute pages are pinned; other pages LRU-evict past
+// POOL_CAP so a hub packet cannot hold 115 PDF plugins in memory.
+const pool=new Map(), POOL_CAP=8;
+let poolClock=0;
 const CAT_ORDER=['Airport Diagram','Departures (SID/DP)','Arrivals (STAR)',
                  'Approaches','Other'];
 // Smart flattening: a category with exactly one visible document
 // drops its header level and the document sits at section root (in
 // taxonomy position).  Zero visible hides the category entirely —
-// no empty header; its documents wait in the section's tucked
-// drawer, and untucking from there (or Shift+X) brings the category
-// back.  2+ visible gets the full group.  The tucked drawer applies
-// the same rule to its tucked counts, recreating the category
-// groups there for sifting.  Purely derived from the tucked set —
-// no extra stored state, so tucking down to one flattens, tucking
-// all hides, untucking regroups.
+// no empty header; its documents wait in the tucked area at the
+// rail's bottom, and untucking from there (or Shift+X) brings the
+// category back.  A section with zero visible items leaves the
+// main rail the same way.  2+ visible gets the full group.  The
+// tucked area applies the same rule to its tucked counts,
+// recreating section -> category -> items for sifting.  Purely
+// derived from the tucked set — no extra stored state, so tucking
+// down to one flattens, tucking all hides, untucking regroups.
 function catDisplay(visCount){
   return visCount===0?'hidden':visCount===1?'flat':'group';
 }
 function itemLabel(it){ return typeof it==='string'?it:it.label; }
 function itemCat(it){ return typeof it==='string'?null:(it.cat||null); }
+function itemKind(it){ return typeof it==='string'?'plate':(it.kind||'plate'); }
+function groupKey(sec, cat){ return sec+'|'+(cat||''); }
+function visibleSections(){
+  // Sections with at least one untucked item, in display order.
+  // Rail numbering and 1..9 jump keys count these only.
+  return order.filter(si=>flat.some(
+    f=>f.sec===si && !tucked.has(f.server)));
+}
 const $=id=>document.getElementById(id);
 function toggle(id){ $(id).classList.toggle('open'); }
 // Sections keep their server identity (original index); `order` is the
@@ -337,13 +423,13 @@ function signature(){
 function saveOrder(){
   try{ localStorage.setItem(storeKey, JSON.stringify(
     {order, tucked:[...tucked], collapsedCats:[...collapsedCats],
-     rotations}));
+     rotations, zooms, itemOrder}));
   }catch(e){}
 }
 function loadOrder(){
   order = packet.sections.map((_,i)=>i);
   tucked = new Set();
-  rotations = {};
+  rotations = {}; zooms = {}; itemOrder = {};
   const total = packet.sections.reduce((n,s)=>n+s.items.length,0);
   try{
     const saved = JSON.parse(localStorage.getItem(storeKey)||'null');
@@ -365,6 +451,22 @@ function loadOrder(){
         if(Number.isInteger(idx) && idx>=0 && idx<total &&
            [90,180,270].includes(v)) rotations[idx]=v;
       }
+    if(saved && saved.zooms && typeof saved.zooms==='object')
+      for(const [k,v] of Object.entries(saved.zooms)){
+        const idx=+k;
+        if(Number.isInteger(idx) && idx>=0 && idx<total &&
+           Number.isFinite(v) && v>=25 && v<=400 && v!==100)
+          zooms[idx]=v;
+      }
+    // Item order: absent in older saves (chart order then).  Keep
+    // only in-range, de-duplicated server indices per group.
+    if(saved && saved.itemOrder && typeof saved.itemOrder==='object')
+      for(const [k,v] of Object.entries(saved.itemOrder)){
+        if(!Array.isArray(v)) continue;
+        const clean=[...new Set(v.filter(
+          x=>Number.isInteger(x) && x>=0 && x<total))];
+        if(clean.length>1) itemOrder[k]=clean;
+      }
   }catch(e){}
 }
 function orderedFlat(){
@@ -374,14 +476,78 @@ function orderedFlat(){
     let server=0;
     for(let s=0;s<si;s++) server+=packet.sections[s].items.length;
     out.push({sec:si, title:packet.sections[si].title,
-              label:itemLabel(it), cat:itemCat(it), server:server+ii});
+              label:itemLabel(it), cat:itemCat(it), kind:itemKind(it),
+              server:server+ii});
   }));
+  // Pilot item order: within each group (category for airport
+  // plates, section otherwise) the members permute among the slots
+  // the group already occupies — category positions and section
+  // boundaries never move, only the sequence inside the group.
+  // Members missing from a saved order (new chart edition) keep
+  // chart order after the ranked ones.
+  const groups=new Map();
+  out.forEach((f,idx)=>{
+    const k=groupKey(f.sec,f.cat);
+    if(!groups.has(k)) groups.set(k,[]);
+    groups.get(k).push(idx);
+  });
+  groups.forEach((slots,k)=>{
+    const saved=itemOrder[k];
+    if(!saved || slots.length<2) return;
+    const rank=new Map(saved.map((srv,i)=>[srv,i]));
+    const members=slots.map(i=>out[i]).sort((a,b)=>
+      (rank.has(a.server)?rank.get(a.server):Infinity)-
+      (rank.has(b.server)?rank.get(b.server):Infinity) ||
+      a.server-b.server);
+    slots.forEach((slot,i)=>{ out[slot]=members[i]; });
+  });
   return out;
+}
+function groupMembers(sec, cat){
+  // Current group sequence as server indices, in flight-flow order.
+  return flat.filter(f=>f.sec===sec && (f.cat||null)===(cat||null))
+             .map(f=>f.server);
+}
+function setGroupOrder(sec, cat, servers){
+  itemOrder[groupKey(sec,cat)]=servers;
+}
+function sectionCats(si){
+  const cats=[...new Set(flat.filter(f=>f.sec===si).map(f=>f.cat))]
+    .sort((a,b)=>CAT_ORDER.indexOf(a)-CAT_ORDER.indexOf(b));
+  return {cats, grouped: cats.length>1 || (cats.length===1 && !!cats[0])};
+}
+function makeItemRow({f,idx}, isTucked){
+  const row=document.createElement('div');
+  row.className='row'+(isTucked?' tucked':'');
+  row.dataset.server=f.server;
+  row.dataset.group=groupKey(f.sec,f.cat);
+  const grip=document.createElement('button');
+  grip.className='igrip'; grip.textContent='\u2630';
+  grip.title='Drag to rearrange within group (Alt+J/K too)';
+  grip.setAttribute('aria-label','Drag to rearrange '+f.label);
+  row.appendChild(grip);
+  const b=document.createElement('button');
+  b.className='item'; b.textContent=f.label; b.id='item-'+idx;
+  b.onclick=()=>show(idx); row.appendChild(b);
+  const t=document.createElement('button');
+  t.className='tuckbtn';
+  t.textContent=isTucked?'\u21a9':'\u2935';
+  t.title=isTucked?'Untuck back into the flight flow'
+                  :'Tuck out of the flight flow (x)';
+  t.setAttribute('aria-label',(isTucked?'Untuck ':'Tuck ')+f.label);
+  t.onclick=()=>isTucked?untuckItem(idx):tuckItem(idx);
+  row.appendChild(t);
+  attachItemDrag(grip, row, f);
+  return row;
 }
 function renderRail(){
   flat = orderedFlat();
   const rail=$('rail'); rail.innerHTML='';
-  order.forEach((si,pos)=>{
+  // Main rail: ONLY sections with visible items.  A section whose
+  // items are all tucked vanishes from here (numbering and jump
+  // keys count visible sections); its pages wait in the one tucked
+  // area at the bottom.  Same for categories inside a section.
+  visibleSections().forEach((si,pos)=>{
     const sec=packet.sections[si];
     const wrap=document.createElement('div');
     wrap.className='sec'; wrap.dataset.sec=si;
@@ -398,31 +564,17 @@ function renderRail(){
       (nTucked?'/'+mine.length:'')+')'));
     wrap.appendChild(h);
     const visible=mine.filter(x=>!tucked.has(x.f.server));
-    const cats=[...new Set(mine.map(x=>x.f.cat))].sort((a,b)=>
-      CAT_ORDER.indexOf(a)-CAT_ORDER.indexOf(b));
-    const grouped = cats.length>1 || (cats.length===1 && cats[0]);
-    const renderItem=({f,idx})=>{
-      const row=document.createElement('div'); row.className='row';
-      const b=document.createElement('button');
-      b.className='item'; b.textContent=f.label; b.id='item-'+idx;
-      b.onclick=()=>show(idx); row.appendChild(b);
-      const t=document.createElement('button');
-      t.className='tuckbtn'; t.textContent='\u2935';
-      t.title='Tuck out of the flight flow (x)';
-      t.setAttribute('aria-label','Tuck '+f.label);
-      t.onclick=()=>tuckItem(idx); row.appendChild(t);
-      wrap.appendChild(row);
-    };
-    if(!grouped) visible.forEach(renderItem);
+    const {cats, grouped}=sectionCats(si);
+    if(!grouped) visible.forEach(x=>wrap.appendChild(makeItemRow(x,false)));
     else cats.forEach(cat=>{
       const inCat=mine.filter(x=>x.f.cat===cat);
       const visCat=inCat.filter(x=>!tucked.has(x.f.server));
       const disp=catDisplay(visCat.length);
-      if(disp==='hidden') return;  // all tucked: drawer holds them
+      if(disp==='hidden') return;  // all tucked: tucked area holds them
       if(disp==='flat'){
         // One visible doc: no header, no collapse, no category
         // tuck button — the item's own tuck button suffices.
-        renderItem(visCat[0]); return;
+        wrap.appendChild(makeItemRow(visCat[0],false)); return;
       }
       const key=si+'|'+cat;
       const head=document.createElement('div'); head.className='cathead';
@@ -438,7 +590,7 @@ function renderRail(){
         rerenderKeep(); };
       head.appendChild(name);
       // Header only renders with 2+ visible, so this button always
-      // tucks; untucking a hidden category happens in the drawer.
+      // tucks; untucking a hidden category happens in the tucked area.
       const tb=document.createElement('button');
       tb.className='cattuck';
       tb.textContent='\u2935';
@@ -446,72 +598,72 @@ function renderRail(){
       tb.setAttribute('aria-label','Tuck '+cat+' in '+sec.title);
       tb.onclick=()=>tuckCategory(si,cat,false);
       head.appendChild(tb); wrap.appendChild(head);
-      if(!collapsedCats.has(key)) visCat.forEach(renderItem);
+      if(!collapsedCats.has(key))
+        visCat.forEach(x=>wrap.appendChild(makeItemRow(x,false)));
     });
-    if(nTucked){
-      const d=document.createElement('button');
-      d.className='drawer';
-      d.textContent=(expanded.has(si)?'\u25be':'\u25b8')+
-        ' tucked ('+nTucked+')';
-      d.setAttribute('aria-expanded', expanded.has(si));
-      d.onclick=()=>{ expanded.has(si)?expanded.delete(si)
-                                      :expanded.add(si);
-                      rerenderKeep(); };
-      wrap.appendChild(d);
-      if(expanded.has(si)){
-        const renderTuckedItem=({f,idx})=>{
-          const row=document.createElement('div');
-          row.className='row tucked';
-          const b=document.createElement('button');
-          b.className='item'; b.textContent=f.label; b.id='item-'+idx;
-          b.onclick=()=>show(idx); row.appendChild(b);
-          const t=document.createElement('button');
-          t.className='tuckbtn'; t.textContent='\u21a9';
-          t.title='Untuck back into the flight flow';
-          t.setAttribute('aria-label','Untuck '+f.label);
-          t.onclick=()=>untuckItem(idx); row.appendChild(t);
-          wrap.appendChild(row);
-        };
-        const tuckedMine=mine.filter(x=>tucked.has(x.f.server));
-        if(!grouped) tuckedMine.forEach(renderTuckedItem);
-        else cats.forEach(cat=>{
-          // The drawer recreates the category groups, so sifting
-          // 100+ tucked hub plates for one file is by type, not by
-          // scroll.  Same smart flattening as the active rail:
-          // 1 tucked in a category renders flat, 0 is hidden, 2+
-          // gets a sub-header with an untuck-whole-category button.
-          const inCat=tuckedMine.filter(x=>x.f.cat===cat);
-          const disp=catDisplay(inCat.length);
-          if(disp==='hidden') return;
-          if(disp==='flat'){ renderTuckedItem(inCat[0]); return; }
-          const head=document.createElement('div');
-          head.className='cathead tuckedcat';
-          const name=document.createElement('div');
-          name.className='catname';
-          name.textContent=cat+' ('+inCat.length+' tucked)';
-          head.appendChild(name);
-          const tb=document.createElement('button');
-          tb.className='cattuck';
-          tb.textContent='\u21a9';
-          tb.title='Untuck whole category back into the flight flow';
-          tb.setAttribute('aria-label',
-            'Untuck all '+cat+' in '+sec.title);
-          tb.onclick=()=>tuckCategory(si,cat,true);
-          head.appendChild(tb); wrap.appendChild(head);
-          inCat.forEach(renderTuckedItem);
-        });
-        const all=document.createElement('button');
-        all.className='untuckall';
-        all.textContent='Untuck all in '+sec.title+' (Shift+X)';
-        all.onclick=()=>untuckSection(si); wrap.appendChild(all);
-      }
-    }
     rail.appendChild(wrap);
     attachDrag(grip, wrap, si);
   });
+  // One global tucked area: full structure recreated — section,
+  // then category, then items — so sifting a hub's tucked plates
+  // is by type, not by scroll.  Untuck works at every level.
+  const nTuckedAll=flat.filter(f=>tucked.has(f.server)).length;
+  if(nTuckedAll){
+    const area=document.createElement('div'); area.id='tuckedarea';
+    const d=document.createElement('button');
+    d.className='drawer';
+    d.textContent=(tuckedOpen?'\u25be':'\u25b8')+
+      ' tucked ('+nTuckedAll+')';
+    d.setAttribute('aria-expanded', tuckedOpen);
+    d.onclick=()=>{ tuckedOpen=!tuckedOpen; rerenderKeep(); };
+    area.appendChild(d);
+    if(tuckedOpen) order.forEach(si=>{
+      const sec=packet.sections[si];
+      const mine=flat.map((f,idx)=>({f,idx}))
+        .filter(x=>x.f.sec===si && tucked.has(x.f.server));
+      if(!mine.length) return;
+      const h=document.createElement('h3');
+      h.textContent=sec.title+' ('+mine.length+' tucked)';
+      area.appendChild(h);
+      const {cats, grouped}=sectionCats(si);
+      if(!grouped) mine.forEach(x=>area.appendChild(makeItemRow(x,true)));
+      else cats.forEach(cat=>{
+        const inCat=mine.filter(x=>x.f.cat===cat);
+        const disp=catDisplay(inCat.length);
+        if(disp==='hidden') return;
+        if(disp==='flat'){
+          area.appendChild(makeItemRow(inCat[0],true)); return;
+        }
+        const head=document.createElement('div');
+        head.className='cathead tuckedcat';
+        const name=document.createElement('div');
+        name.className='catname';
+        name.textContent=cat+' ('+inCat.length+' tucked)';
+        head.appendChild(name);
+        const tb=document.createElement('button');
+        tb.className='cattuck';
+        tb.textContent='\u21a9';
+        tb.title='Untuck whole category back into the flight flow';
+        tb.setAttribute('aria-label',
+          'Untuck all '+cat+' in '+sec.title);
+        tb.onclick=()=>tuckCategory(si,cat,true);
+        head.appendChild(tb); area.appendChild(head);
+        inCat.forEach(x=>area.appendChild(makeItemRow(x,true)));
+      });
+      const all=document.createElement('button');
+      all.className='untuckall';
+      all.textContent='Untuck all in '+sec.title;
+      all.onclick=()=>untuckSection(si); area.appendChild(all);
+    });
+    rail.appendChild(area);
+  }
   const reset=document.createElement('button');
   reset.id='resetorder'; reset.textContent='Reset section order (0)';
   reset.onclick=resetOrder; rail.appendChild(reset);
+  const resetItems=document.createElement('button');
+  resetItems.id='resetitems';
+  resetItems.textContent='Reset item order (Alt+0)';
+  resetItems.onclick=resetItemOrder; rail.appendChild(resetItems);
 }
 function applyOrder(keepServer){
   renderRail(); saveOrder();
@@ -519,11 +671,37 @@ function applyOrder(keepServer){
   show(idx<0?0:idx, true);
 }
 function moveSection(si, delta){
-  const pos=order.indexOf(si), next=pos+delta;
-  if(pos<0||next<0||next>=order.length) return;
+  // Swap with the next VISIBLE section that way: hidden (all-tucked)
+  // sections keep their place in the full order, and moving a
+  // section the pilot can see always has a visible effect — even
+  // when the current page is tucked and its section has left the rail.
+  const pos=order.indexOf(si);
+  if(pos<0) return;
+  const vis=new Set(visibleSections());
+  let next=pos+delta;
+  while(next>=0 && next<order.length && !vis.has(order[next]))
+    next+=delta;
+  if(next<0||next>=order.length) return;
   const keep=flat[cur].server;
   [order[pos],order[next]]=[order[next],order[pos]];
   applyOrder(keep);
+}
+function moveItem(delta){
+  // Alt+J/K: move the current item within its group.  At the group
+  // boundary it stops — items never cross into another category or
+  // section; that structure is the chart's, not the pilot's to break.
+  if(!flat.length) return;
+  const f=flat[cur];
+  const members=groupMembers(f.sec,f.cat);
+  const pos=members.indexOf(f.server), next=pos+delta;
+  if(pos<0||next<0||next>=members.length) return;
+  [members[pos],members[next]]=[members[next],members[pos]];
+  setGroupOrder(f.sec,f.cat,members);
+  rerenderKeep();
+}
+function resetItemOrder(){
+  itemOrder={};
+  rerenderKeep();  // section order and tucked state untouched
 }
 function resetOrder(){
   const keep=flat.length?flat[cur].server:0;
@@ -533,11 +711,11 @@ function resetOrder(){
   const idx=flat.findIndex(f=>f.server===keep);
   show(idx<0?0:idx, true);
 }
-function rerenderKeep(){
+function rerenderKeep(noScroll){
   const keep=flat.length?flat[cur].server:0;
   renderRail(); saveOrder();
   const idx=flat.findIndex(f=>f.server===keep);
-  show(idx<0?0:idx, true);
+  show(idx<0?0:idx, true, noScroll);
 }
 function nextVisible(from, dir){
   // Next untucked page in flight flow; -1 if none that way.
@@ -565,12 +743,11 @@ function untuckItem(idx){
 }
 function untuckSection(si){
   flat.forEach(f=>{ if(f.sec===si) tucked.delete(f.server); });
-  expanded.delete(si);
   rerenderKeep();
 }
 function tuckCategory(si, cat, untuck){
   // Whole-category tuck/untuck: same tucked state as per-item tuck,
-  // so drawer, j/k skip and persistence compose unchanged.
+  // so tucked area, j/k skip and persistence compose unchanged.
   const inCat=flat.filter(f=>f.sec===si&&f.cat===cat);
   if(untuck){ inCat.forEach(f=>tucked.delete(f.server)); rerenderKeep();
     return; }
@@ -647,6 +824,77 @@ function attachDrag(grip, wrap, si){
     document.addEventListener('pointercancel',up);
   });
 }
+function attachItemDrag(grip, row, f){
+  // Drag an item within its group (category for plates, section
+  // otherwise) — same pointer/midpoint-hysteresis/edge-autoscroll
+  // discipline as section drag.  Only rows of the same group are
+  // targets, in whichever rail area they currently sit (main rail
+  // or tucked area), so ordering tucked plates works too.
+  grip.addEventListener('pointerdown', e=>{
+    e.preventDefault();
+    try{ grip.setPointerCapture(e.pointerId); }catch(err){}
+    const key=groupKey(f.sec,f.cat);
+    let lastY=e.clientY, scrollTimer=null;
+    const rail=$('rail');
+    const mark=()=>{
+      document.querySelectorAll('#rail .row.dragging')
+        .forEach(el=>el.classList.remove('dragging'));
+      const el=document.querySelector(
+        '#rail .row[data-server="'+f.server+'"]');
+      if(el) el.classList.add('dragging');
+    };
+    mark();
+    const tryReorder=y=>{
+      const rows=[...document.querySelectorAll('#rail .row')]
+        .filter(el=>el.dataset.group===key);
+      const target=rows.find(el=>{
+        const r=el.getBoundingClientRect();
+        return y>=r.top && y<=r.bottom;
+      });
+      if(!target || +target.dataset.server===f.server) return;
+      const members=groupMembers(f.sec,f.cat);
+      const from=members.indexOf(f.server);
+      const to=members.indexOf(+target.dataset.server);
+      if(from<0||to<0||from===to) return;
+      const r=target.getBoundingClientRect(), mid=r.top+r.height/2;
+      const HYST=8;
+      if(to>from && y<mid+HYST) return;
+      if(to<from && y>mid-HYST) return;
+      members.splice(from,1); members.splice(to,0,f.server);
+      setGroupOrder(f.sec,f.cat,members);
+      rerenderKeep(true);  // no scroll-into-view fighting the drag
+      mark();
+    };
+    const move=ev=>{
+      lastY=ev.clientY;
+      tryReorder(lastY);
+      const rr=rail.getBoundingClientRect(), EDGE=56;
+      const dy = lastY<rr.top+EDGE || lastY>rr.bottom-EDGE;
+      if(dy && !scrollTimer){
+        scrollTimer=setInterval(()=>{
+          const rr2=rail.getBoundingClientRect();
+          const d = lastY<rr2.top+EDGE ? -12
+                  : lastY>rr2.bottom-EDGE ? 12 : 0;
+          if(!d){ clearInterval(scrollTimer); scrollTimer=null; return; }
+          rail.scrollTop+=d;
+          tryReorder(lastY);
+        }, 30);
+      }
+    };
+    const up=()=>{
+      if(scrollTimer) clearInterval(scrollTimer);
+      document.removeEventListener('pointermove',move);
+      document.removeEventListener('pointerup',up);
+      document.removeEventListener('pointercancel',up);
+      document.querySelectorAll('#rail .row.dragging')
+        .forEach(el=>el.classList.remove('dragging'));
+      saveOrder();
+    };
+    document.addEventListener('pointermove',move);
+    document.addEventListener('pointerup',up);
+    document.addEventListener('pointercancel',up);
+  });
+}
 async function load(){
   packet = await (await fetch('/api/packet.json')).json();
   storeKey = signature(); loadOrder();
@@ -662,6 +910,46 @@ async function load(){
   const first=flat.findIndex(f=>!tucked.has(f.server));
   show(first<0?0:first);
 }
+function pageZoom(server){ return zooms[server]||100; }
+function pageSrc(server){
+  return '/page/'+server+'#zoom='+pageZoom(server)+
+         '&toolbar=0&navpanes=0';
+}
+function ensurePage(f){
+  // One iframe per visited page, kept alive hidden.  Returning to a
+  // page never touches its src, so the PDF viewer's zoom and pan
+  // are exactly where the pilot left them.
+  let entry=pool.get(f.server);
+  if(!entry){
+    const wrap=document.createElement('div');
+    wrap.className='pagewrap';
+    const rot=document.createElement('div');
+    rot.className='rotwrap';
+    const iframe=document.createElement('iframe');
+    iframe.title=f.label;
+    iframe.src=pageSrc(f.server);
+    rot.appendChild(iframe); wrap.appendChild(rot);
+    $('pool').appendChild(wrap);
+    entry={wrap, rot, iframe,
+           pinned: f.kind==='sectional' || f.kind==='enroute',
+           lastUsed:0};
+    pool.set(f.server, entry);
+  }
+  entry.lastUsed=++poolClock;
+  // Bound memory: evict least-recently-used non-pinned pages past
+  // the cap (never the page on screen).  An evicted plate reloads
+  // on revisit at its remembered zoom; pan is the price, and it is
+  // never charged on a sectional/enroute chart.
+  const evictable=[...pool.entries()]
+    .filter(([srv,e])=>!e.pinned && srv!==f.server)
+    .sort((a,b)=>a[1].lastUsed-b[1].lastUsed);
+  let nonPinned=[...pool.values()].filter(e=>!e.pinned).length;
+  for(const [srv,e] of evictable){
+    if(nonPinned<=POOL_CAP) break;
+    e.wrap.remove(); pool.delete(srv); nonPinned--;
+  }
+  return entry;
+}
 function pageRotation(){
   return flat.length ? (rotations[flat[cur].server]||0) : 0;
 }
@@ -670,17 +958,23 @@ function applyRotation(){
   // swapped, so its rotated bounding box is exactly the pane — the
   // page fills it, aspect preserved, nothing clipped.  The scale
   // term is computed from the pane so any future wrapper sizing
-  // still fits; today it evaluates to 1.
-  const stage=$('stage'), wrap=$('rotwrap');
+  // still fits; today it evaluates to 1.  Rotation is a CSS
+  // transform on the current page's own wrapper — the iframe and
+  // its PDF view state are untouched.
+  if(!flat.length) return;
+  const entry=pool.get(flat[cur].server);
+  const stage=$('stage');
   const W=stage.clientWidth, H=stage.clientHeight;
-  if(!W||!H) return;
-  const deg=pageRotation(), odd=(deg%180!==0);
-  const w=odd?H:W, h=odd?W:H;
-  const bw=odd?h:w, bh=odd?w:h;   // rotated bounding box
-  const s=Math.min(W/bw, H/bh);
-  wrap.style.width=w+'px'; wrap.style.height=h+'px';
-  wrap.style.transform='translate(-50%,-50%) rotate('+deg+'deg) '+
-    'scale('+s+')';
+  const deg=pageRotation();
+  if(entry && W && H){
+    const odd=(deg%180!==0);
+    const w=odd?H:W, h=odd?W:H;
+    const bw=odd?h:w, bh=odd?w:h;   // rotated bounding box
+    const s=Math.min(W/bw, H/bh);
+    entry.rot.style.width=w+'px'; entry.rot.style.height=h+'px';
+    entry.rot.style.transform='translate(-50%,-50%) rotate('+deg+
+      'deg) scale('+s+')';
+  }
   $('rotate').innerHTML='\u27f3 Rotate'+(deg?' '+deg+'\u00b0':'');
 }
 function rotatePage(reset){
@@ -690,23 +984,53 @@ function rotatePage(reset){
   if(deg) rotations[server]=deg; else delete rotations[server];
   saveOrder(); applyRotation();
 }
+function zoomPage(delta){
+  if(!flat.length) return;
+  const server=flat[cur].server;
+  const z=Math.max(25,Math.min(400,pageZoom(server)+delta));
+  if(z===pageZoom(server)) return;
+  if(z===100) delete zooms[server]; else zooms[server]=z;
+  saveOrder();
+  // Changing zoom reloads this page's PDF view at the new zoom
+  // (pan resets — that is the +/- bargain).  Merely returning to
+  // the page never reloads it; the pool keeps the view as left.
+  const entry=pool.get(server);
+  if(entry) entry.iframe.src=pageSrc(server);
+  show(cur, true, true);
+}
 window.addEventListener('resize', applyRotation);
-function show(i, keepView){
+function show(i, keepView, noScroll){
   if(!flat.length) return;
   cur=Math.max(0,Math.min(flat.length-1,i));
   document.querySelectorAll('#rail .item').forEach(el=>el.classList.remove('active'));
-  const el=$('item-'+cur); if(el){ el.classList.add('active');
-    el.scrollIntoView({block:'nearest'}); }
-  const src='/page/'+flat[cur].server+'#zoom='+zoom+'&toolbar=0&navpanes=0';
-  if(!keepView || !$('view').src.endsWith(src)) $('view').src=src;
+  const el=$('item-'+cur);
+  if(el){ el.classList.add('active');
+    if(!noScroll) el.scrollIntoView({block:'nearest'}); }
+  const entry=ensurePage(flat[cur]);
+  pool.forEach((e,srv)=>e.wrap.classList.toggle(
+    'current', srv===flat[cur].server));
   applyRotation();
   const visible=flat.filter(f=>!tucked.has(f.server));
+  const z=pageZoom(flat[cur].server);
+  const zlabel=z!==100?' \u00b7 '+z+'%':'';
+  // Position stays sane even when the current page is tucked and
+  // its section has left the rail: name it, don't count it.
   $('pos').textContent = tucked.has(flat[cur].server)
-    ? 'tucked — '+flat[cur].label
+    ? 'tucked — '+flat[cur].label+zlabel
     : (visible.indexOf(flat[cur])+1)+' / '+visible.length+
-      ' — '+flat[cur].label;
+      ' — '+flat[cur].label+zlabel;
 }
 document.addEventListener('keydown',e=>{
+  if(e.altKey){
+    // Alt+J/K moves the item (e.code, so Option-key layouts that
+    // remap e.key still work); Alt+0 resets item order only.
+    if(e.code==='KeyJ'){ e.preventDefault(); moveItem(1); }
+    else if(e.code==='KeyK'){ e.preventDefault(); moveItem(-1); }
+    else if(e.code==='Digit0'){ e.preventDefault(); resetItemOrder(); }
+    return;
+  }
+  if(e.ctrlKey||e.metaKey) return;
+  if(!flat.length) return;
   if(e.key==='J'||e.key===']') moveSection(flat[cur].sec, 1);
   else if(e.key==='K'||e.key==='[') moveSection(flat[cur].sec, -1);
   else if(e.key==='j'||e.key==='ArrowDown'||e.key==='ArrowRight') step(1);
@@ -717,14 +1041,14 @@ document.addEventListener('keydown',e=>{
   else if(e.key==='X') untuckSection(flat[cur].sec);
   else if(e.key==='0') resetOrder();
   else if(e.key>='1'&&e.key<='9'){
-    const si=order[+e.key-1];
+    // Jump keys count visible sections only, matching the rail.
+    const si=visibleSections()[+e.key-1];
     if(si!==undefined){
-      let idx=flat.findIndex(f=>f.sec===si&&!tucked.has(f.server));
-      if(idx<0) idx=flat.findIndex(f=>f.sec===si);
+      const idx=flat.findIndex(f=>f.sec===si&&!tucked.has(f.server));
       if(idx>=0) show(idx); }
   }
-  else if(e.key==='+'||e.key==='='){ zoom=Math.min(400,zoom+25); show(cur); }
-  else if(e.key==='-'){ zoom=Math.max(25,zoom-25); show(cur); }
+  else if(e.key==='+'||e.key==='=') zoomPage(25);
+  else if(e.key==='-') zoomPage(-25);
   else if(e.key==='f'){ document.fullscreenElement?document.exitFullscreen()
                         :document.documentElement.requestFullscreen(); }
   else if(e.key==='?') toggle('help');
