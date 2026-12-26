@@ -35,16 +35,23 @@ Keyboard-first (laptop beside the sim, one hand on the yoke):
   r                 rotate current page 90 degrees (many SID/STAR/
                     diagram plates are landscape); remembered per page
   Shift+R           reset current page rotation to 0
-  + / -             zoom, remembered per page (browser PDF viewer
-                    zoom; rotation is kept)
+  + / -             zoom, remembered per page
+  drag/wheel/pinch  sectional/enroute charts are tiled pan/zoom
+                    surfaces (drag pan, wheel zoom to cursor,
+                    pinch, double-click step); center+scale are
+                    remembered per chart across flips and reloads
   f                 fullscreen
   ?                 help
 
-Visited pages stay alive in a hidden pool, so flipping away from a
-sectional/enroute chart and back restores the exact zoom and pan
-the pilot left — no re-finding your place mid-flight.  Sectional
-and enroute pages are pinned (never evicted); other pages are
-LRU-capped to bound memory.
+Sectional/enroute charts render as server-side tile pyramids
+(512px JPEG tiles, power-of-two levels) on a client pan/zoom
+canvas — the browser's native PDF viewer proved unable to keep
+small print readable on a native 24000px enroute chart
+(GmI01-verified Dec 26, 2026), so charts are maps here, not
+documents.  View state (center+scale) persists per chart.
+Airport plates/supplements stay in the keep-alive PDF pool:
+visited pages stay alive hidden, pinned for charts that fall
+back to PDF, LRU-capped otherwise.
 
 Touch targets are sized for the future tablet version.  No external
 dependencies in the page itself — it works offline on a LAN/NAS.
@@ -58,9 +65,15 @@ ground study only.
 
 import argparse
 import datetime as dt
+import io
 import json
+import math
 import os
+import re
 import sys
+import threading
+import zipfile
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -76,6 +89,294 @@ CATEGORIES = {
     "STAR": "Arrivals (STAR)",
     "IAP": "Approaches",
 }
+
+# ---------------------------------------------------------------------
+# Tiled chart renderer (rung 3 seed).
+#
+# Why: Dec 26, 2026 Julian verified on GmI01 that even a native
+# 24000x8000 enroute chart, encoded q95 4:4:4 as a one-page PDF
+# (45.9 MB, terminal-verified), is unreadable zoomed in the
+# browser's native PDF viewer — the PDF plugin is the bottleneck
+# for huge rasters, not the pixels.  So sectional/enroute charts
+# no longer go through an iframe: the server holds the source
+# raster and serves 512px JPEG tiles from a power-of-two pyramid;
+# the client is a pan/zoom canvas that only ever requests the
+# tiles intersecting the viewport, at the level whose texel
+# density matches the screen.  Airport plates/supplements keep
+# the keep-alive PDF pool (they are documents; charts are maps).
+#
+# The canvas surface carries an overlay layer (second canvas,
+# same transform) where bearing/distance measurement will hook
+# in: overlay drawing happens in source-pixel coordinates via
+# the same center/scale/rotation transform as the tiles.
+
+TILE_PX = 512
+# GeoTIFF tags that carry georeferencing (for future measurement):
+# 33550 ModelPixelScale, 33922 ModelTiepoint, 34264
+# ModelTransformation, 34735 GeoKeyDirectory, 34736 GeoDoubleParams,
+# 34737 GeoAsciiParams.
+GEO_TAGS = (33550, 33922, 34264, 34735, 34736, 34737)
+
+
+class ChartSource:
+    """One chart raster held server-side, served as pyramid tiles.
+
+    Level d (0 = full resolution) is the source downsampled by
+    2**d; a tile at level d covers a (512*2**d)px square of
+    source.  Tiles are cropped+resized on demand under a lock
+    (Pillow is not thread-safe on one image) and cached as JPEG
+    bytes.  Memory: the decoded source stays resident — a native
+    enroute chart is ~576 MB as RGB.  That is Julian's
+    max-res-first ruling; the log line at open states the cost.
+    """
+
+    def __init__(self, img, label):
+        self.img = img
+        self.label = label
+        self.w, self.h = img.size
+        self.lock = threading.Lock()
+        self.tile_cache = {}
+        # Coarsest level: whole chart fits in about one tile.
+        self.max_level = max(0, math.ceil(
+            math.log2(max(self.w, self.h) / TILE_PX)))
+
+    def level_dims(self, d):
+        f = 2 ** d
+        return (math.ceil(self.w / f), math.ceil(self.h / f))
+
+    def tile(self, d, x, y):
+        """JPEG bytes for tile (d,x,y), or None if out of bounds."""
+        if d < 0 or d > self.max_level:
+            return None
+        lw, lh = self.level_dims(d)
+        if x < 0 or y < 0 or x * TILE_PX >= lw or y * TILE_PX >= lh:
+            return None
+        key = (d, x, y)
+        with self.lock:
+            hit = self.tile_cache.get(key)
+            if hit is not None:
+                return hit
+            f = 2 ** d
+            box = (x * TILE_PX * f, y * TILE_PX * f,
+                   min(self.w, (x + 1) * TILE_PX * f),
+                   min(self.h, (y + 1) * TILE_PX * f))
+            crop = self.img.crop(box)
+            if f > 1:
+                crop = crop.resize(
+                    (math.ceil((box[2] - box[0]) / f),
+                     math.ceil((box[3] - box[1]) / f)),
+                    _pil().Image.LANCZOS)
+            buf = io.BytesIO()
+            crop.save(buf, "JPEG", quality=90, subsampling=0)
+            data = buf.getvalue()
+            if len(self.tile_cache) > 1024:
+                self.tile_cache.clear()
+            self.tile_cache[key] = data
+            return data
+
+
+def _pil():
+    try:
+        from PIL import Image
+    except ImportError:
+        raise RuntimeError(
+            "Tiled chart rendering needs Pillow:  pip install Pillow")
+    Image.MAX_IMAGE_PIXELS = None  # charts are legitimately huge
+    return type("P", (), {"Image": Image})
+
+
+def _to_rgb(img):
+    img.load()
+    if img.mode not in ("RGB", "L"):
+        img = img.convert("RGB")
+    return img
+
+
+def open_enroute_source(target, edition_iso, chart):
+    """GeoTIFF inside the enroute ZIP -> ChartSource (+ geo info)."""
+    edition_dir = os.path.join(target, "enroute", edition_iso)
+    wanted = chart.lower()
+    for name in sorted(os.listdir(edition_dir)):
+        if name.lower().rsplit(".", 1)[0] != wanted:
+            continue
+        if not name.lower().endswith(".zip"):
+            continue
+        with zipfile.ZipFile(os.path.join(edition_dir, name)) as z:
+            members = z.namelist()
+            tifs = [n for n in members
+                    if n.lower().endswith((".tif", ".tiff"))]
+            if not tifs:
+                raise RuntimeError(
+                    "%s contains no TIF (contents: %s)" % (name, members))
+            raw = z.read(tifs[0])
+        img = _pil().Image.open(io.BytesIO(raw))
+        geo = {}
+        try:
+            tags = img.tag_v2
+            for t in GEO_TAGS:
+                if t in tags:
+                    v = tags[t]
+                    geo[str(t)] = (list(v) if isinstance(v, tuple)
+                                   else v)
+        except Exception:
+            pass
+        img = _to_rgb(img)
+        src = ChartSource(img, chart)
+        print("Chart %s: GeoTIFF %dx%d mode %s, ~%.0f MB decoded, "
+              "tiles to level %d; ZIP members %s; geo tags %s"
+              % (chart, src.w, src.h, img.mode,
+                 src.w * src.h * len(img.getbands()) / 1e6,
+                 src.max_level, members,
+                 sorted(geo) or "none"),
+              file=sys.stderr, flush=True)
+        src.geo = geo
+        src.members = members
+        return src
+    raise RuntimeError("Enroute chart %r not in edition %s"
+                       % (chart, edition_iso))
+
+
+def _pdf_image_via_pypdf(path):
+    """Largest embedded raster via pypdf; (img, info) or raise."""
+    from pypdf import PdfReader
+    reader = PdfReader(path)
+    best, infos = None, []
+    for page in reader.pages:
+        for im in page.images:
+            try:
+                pil = im.image
+            except Exception as e:
+                infos.append("%s: decode failed %s" % (im.name, e))
+                continue
+            infos.append("%s %dx%d mode %s"
+                         % (im.name, pil.size[0], pil.size[1], pil.mode))
+            if best is None or pil.size[0] * pil.size[1] > \
+                    best.size[0] * best.size[1]:
+                best = pil
+    if best is None:
+        raise RuntimeError("pypdf found no decodable images (%s)"
+                           % "; ".join(infos))
+    return best, infos
+
+
+def _unfilter_png_rows(raw, w, h, bpp):
+    """Undo PNG predictors (PDF FlateDecode Predictor >= 10)."""
+    stride = w * bpp
+    out = bytearray()
+    prev = bytearray(stride)
+    pos = 0
+    for _ in range(h):
+        ft = raw[pos]; pos += 1
+        row = bytearray(raw[pos:pos + stride]); pos += stride
+        if ft == 1:
+            for i in range(bpp, stride):
+                row[i] = (row[i] + row[i - bpp]) & 0xFF
+        elif ft == 2:
+            for i in range(stride):
+                row[i] = (row[i] + prev[i]) & 0xFF
+        elif ft == 3:
+            for i in range(stride):
+                left = row[i - bpp] if i >= bpp else 0
+                row[i] = (row[i] + ((left + prev[i]) >> 1)) & 0xFF
+        elif ft == 4:
+            for i in range(stride):
+                a = row[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pr = a if (pa <= pb and pa <= pc) else \
+                    (b if pb <= pc else c)
+                row[i] = (row[i] + pr) & 0xFF
+        elif ft != 0:
+            raise RuntimeError("bad PNG row filter %d" % ft)
+        out += row
+        prev = row
+    return bytes(out)
+
+
+def _pdf_image_stdlib(path):
+    """Largest embedded raster via a minimal stdlib PDF scan.
+
+    Handles the filters chart PDFs actually use: DCTDecode
+    (JPEG bytes straight to Pillow), JPXDecode (JPEG 2000, if
+    Pillow has libopenjpeg), FlateDecode (zlib raw pixels, PNG
+    predictors undone).  Anything else raises -> caller falls
+    back to the PDF iframe for that page.
+    """
+    with open(path, "rb") as f:
+        data = f.read()
+    best, infos = None, []
+    for m in re.finditer(rb"<<(.*?)>>\s*stream\r?\n", data, re.S):
+        d = m.group(1)
+        if b"/Subtype" not in d or b"/Image" not in d:
+            continue
+        def num(key):
+            mm = re.search(rb"/" + key + rb"\s+(\d+)", d)
+            return int(mm.group(1)) if mm else None
+        w, h = num(b"Width"), num(b"Height")
+        if not w or not h:
+            continue
+        filt = re.search(rb"/Filter\s*/(\w+)", d)
+        filt = filt.group(1).decode() if filt else "none"
+        cs = re.search(rb"/ColorSpace\s*/(\w+)", d)
+        cs = cs.group(1).decode() if cs else "?"
+        bpc = num(b"BitsPerComponent") or 8
+        length = num(b"Length")
+        start = m.end()
+        stream = data[start:start + length] if length else \
+            data[start:data.find(b"endstream", start)].rstrip(b"\r\n")
+        infos.append("%dx%d %s %s %dbpc" % (w, h, filt, cs, bpc))
+        if best is not None and w * h <= best[0] * best[1]:
+            continue
+        img = None
+        if filt in ("DCTDecode", "JPXDecode"):
+            img = _pil().Image.open(io.BytesIO(stream))
+            img.load()
+        elif filt == "FlateDecode" and bpc == 8:
+            mode = {"DeviceRGB": "RGB", "DeviceGray": "L",
+                    "DeviceCMYK": "CMYK"}.get(cs)
+            if mode is None:
+                continue
+            raw = zlib.decompress(stream)
+            pred = num(b"Predictor") or 1
+            if pred >= 10:
+                raw = _unfilter_png_rows(raw, w, h, len(mode))
+            img = _pil().Image.frombytes(mode, (w, h), raw)
+        if img is not None:
+            best = (w, h, img)
+    if best is None:
+        raise RuntimeError("no decodable image XObject (%s)"
+                           % "; ".join(infos))
+    return best[2], infos
+
+
+def open_sectional_source(path, label):
+    """Embedded raster from a visual-chart PDF -> ChartSource.
+
+    pypdf first (Julian's venv has it); stdlib scan if pypdf is
+    missing or fails.  Raises on total failure — the caller then
+    serves that page through the old PDF iframe and logs why.
+    """
+    errors = []
+    for opener in (_pdf_image_via_pypdf, _pdf_image_stdlib):
+        try:
+            img, infos = opener(path)
+            img = _to_rgb(img)
+            src = ChartSource(img, label)
+            print("Chart %s: sectional raster %dx%d mode %s via %s, "
+                  "~%.0f MB decoded, tiles to level %d; images: %s"
+                  % (label, src.w, src.h, img.mode, opener.__name__,
+                     src.w * src.h * len(img.getbands()) / 1e6,
+                     src.max_level, "; ".join(infos)),
+                  file=sys.stderr, flush=True)
+            src.geo = {}
+            src.members = infos
+            return src
+        except Exception as e:
+            errors.append("%s: %s" % (opener.__name__, e))
+    raise RuntimeError("; ".join(errors))
+
 
 
 def build_packet(args):
@@ -165,6 +466,29 @@ def build_packet(args):
                           for p in pages],
             })
 
+    # Tiled rendering for sectional/enroute: open the source
+    # raster now so the packet can carry dimensions and the
+    # client can do view math before the first tile.  Failure
+    # (no Pillow, undecodable sectional image) falls back to the
+    # PDF iframe for that page — logged, never silent.
+    for sec in sections:
+        for item in sec["items"]:
+            if item.get("pkind") not in ("sectional", "enroute"):
+                continue
+            try:
+                if item["pkind"] == "enroute":
+                    item["source"] = open_enroute_source(
+                        args.target, item["edition"], item["chart"])
+                else:
+                    item["source"] = open_sectional_source(
+                        item["src"], item["label"])
+            except Exception as e:
+                print("Chart %s: tiled rendering unavailable (%s) — "
+                      "serving PDF page instead"
+                      % (item["label"], e),
+                      file=sys.stderr, flush=True)
+                item["source"] = None
+
     packet = {
         "generated": today.isoformat(),
         "expired": expired,
@@ -178,7 +502,15 @@ def build_packet(args):
                                  # Client pins sectional/enroute pages
                                  # in its keep-alive pool (view state
                                  # must survive flipping away/back).
-                                 "kind": i.get("pkind", "plate")}
+                                 "kind": i.get("pkind", "plate"),
+                                 # Tiled chart surface when the
+                                 # server holds the raster; dims let
+                                 # the client fit/zoom before tiles.
+                                 "tiled": bool(i.get("source")),
+                                 "w": i["source"].w if i.get("source")
+                                      else None,
+                                 "h": i["source"].h if i.get("source")
+                                      else None}
                                 for i in s["items"]]}
                      for s in sections],
     }
@@ -269,6 +601,14 @@ PAGE = """<!DOCTYPE html>
      with no clipping.  The watermark stays outside, always upright. */
   .rotwrap { position:absolute; left:50%; top:50%; }
   .rotwrap iframe { width:100%; height:100%; border:0; display:block; }
+  /* Tiled chart surface: canvas tiles + overlay canvas (future
+     bearing/distance drawing lives on the overlay, same
+     transform).  touch-action none so pointer events own pan and
+     pinch instead of the browser scrolling/zooming the page. */
+  .chartsurf { position:absolute; inset:0; overflow:hidden;
+               background:#05070a; cursor:grab; touch-action:none; }
+  .chartsurf:active { cursor:grabbing; }
+  .chartsurf canvas { position:absolute; inset:0; display:block; }
   #wm { position:absolute; inset:0; display:none; place-items:center;
         pointer-events:none; z-index:2; }
   #wm span { font-size:15vw; font-weight:900; color:rgba(230,57,70,.28);
@@ -344,11 +684,15 @@ rail)</td></tr>
 per page, so flipping away and back keeps orientation. Never
 auto-rotates — the pilot decides</td></tr>
 <tr><td><b>Shift+R</b></td><td>reset current page rotation to 0&deg;</td></tr>
-<tr><td><b>+ / -</b></td><td>zoom, remembered <b>per page</b>. Visited
-pages stay alive hidden, so flipping away from a sectional or
-enroute chart and back restores your exact zoom and pan — set the
-chart up once, then flip freely. (Changing zoom itself reloads that
-page's view; returning to it does not.)</td></tr>
+<tr><td><b>+ / -</b></td><td>zoom, remembered <b>per page</b></td></tr>
+<tr><td><b>drag / wheel / pinch</b></td><td>sectional and enroute
+charts render as tiles on a pan/zoom surface (the browser PDF
+viewer cannot keep small print readable on a 24000px chart):
+drag to pan, wheel zooms to the cursor, pinch zooms, double-click
+steps in (Shift+double-click steps out), + / - zoom the center.
+Your exact center and scale are remembered per chart — flip to a
+plate and back and the chart is precisely where you left it, even
+after a reload</td></tr>
 <tr><td><b>f</b></td><td>fullscreen</td></tr>
 <tr><td><b>?</b></td><td>this help</td></tr></table>
 <p style="margin-top:.8em"><button onclick="toggle('help')">Close</button></p>
@@ -376,6 +720,10 @@ let zooms={};
 // (category '' for ungrouped sections): arrays of server page
 // indices.  Absent group = chart order.  Persisted per packet.
 let itemOrder={};
+// Tiled-chart view state per server index: {cx, cy, scale} —
+// center in source pixels, scale = screen px per source px.
+// Persisted with the rest, so a chart reopens exactly as left.
+let chartViews={};
 // Keep-alive page pool: server index -> {wrap, rot, iframe, pinned,
 // lastUsed}.  A visited page's iframe is hidden, never reloaded, so
 // the native PDF viewer's zoom/pan survives flipping away and back
@@ -423,13 +771,13 @@ function signature(){
 function saveOrder(){
   try{ localStorage.setItem(storeKey, JSON.stringify(
     {order, tucked:[...tucked], collapsedCats:[...collapsedCats],
-     rotations, zooms, itemOrder}));
+     rotations, zooms, itemOrder, chartViews}));
   }catch(e){}
 }
 function loadOrder(){
   order = packet.sections.map((_,i)=>i);
   tucked = new Set();
-  rotations = {}; zooms = {}; itemOrder = {};
+  rotations = {}; zooms = {}; itemOrder = {}; chartViews = {};
   const total = packet.sections.reduce((n,s)=>n+s.items.length,0);
   try{
     const saved = JSON.parse(localStorage.getItem(storeKey)||'null');
@@ -467,6 +815,15 @@ function loadOrder(){
           x=>Number.isInteger(x) && x>=0 && x<total))];
         if(clean.length>1) itemOrder[k]=clean;
       }
+    if(saved && saved.chartViews &&
+       typeof saved.chartViews==='object')
+      for(const [k,v] of Object.entries(saved.chartViews)){
+        const idx=+k;
+        if(Number.isInteger(idx) && idx>=0 && idx<total && v &&
+           Number.isFinite(v.cx) && Number.isFinite(v.cy) &&
+           Number.isFinite(v.scale) && v.scale>0)
+          chartViews[idx]={cx:v.cx, cy:v.cy, scale:v.scale};
+      }
   }catch(e){}
 }
 function orderedFlat(){
@@ -477,6 +834,7 @@ function orderedFlat(){
     for(let s=0;s<si;s++) server+=packet.sections[s].items.length;
     out.push({sec:si, title:packet.sections[si].title,
               label:itemLabel(it), cat:itemCat(it), kind:itemKind(it),
+              tiled:!!(it && it.tiled), w:it&&it.w, h:it&&it.h,
               server:server+ii});
   }));
   // Pilot item order: within each group (category for airport
@@ -915,6 +1273,229 @@ function pageSrc(server){
   return '/page/'+server+'#zoom='+pageZoom(server)+
          '&toolbar=0&navpanes=0';
 }
+/*CHARTMATH*/
+// --- Tiled chart view math (pure; harness-tested) ----------------
+// A chart view is {cx, cy, scale}: center in source pixels, scale
+// in screen px per source px (CSS px, in the surface's local,
+// pre-rotation coordinate frame).  Rotation is a CSS transform on
+// the wrapper; pointer deltas are converted into the local frame
+// with screenDeltaToLocal so pan direction is always "grab the
+// chart" at 0/90/180/270.
+const TILE_PX=512;
+function chartFitScale(W,H,w,h){ return Math.min(W/w,H/h); }
+function chartMaxLevel(w,h){
+  return Math.max(0,Math.ceil(Math.log2(Math.max(w,h)/TILE_PX)));
+}
+function chartLevelForScale(scale,w,h,dpr){
+  // Coarsest level whose texel density still meets the screen:
+  // level d texels are 2^-d source px; want 2^-d >= scale*dpr,
+  // i.e. d <= log2(1/(scale*dpr)).  Floor keeps density >= screen.
+  const d=Math.floor(Math.log2(1/(scale*(dpr||1))));
+  return Math.max(0,Math.min(chartMaxLevel(w,h),d));
+}
+function chartClampView(view,W,H,w,h){
+  const fit=chartFitScale(W,H,w,h);
+  view.scale=Math.max(fit*0.95,Math.min(2,view.scale));
+  // Pan clamp: center may leave the chart by a quarter viewport
+  // (in source px) so edges can be centered, but the chart can
+  // never be lost off-screen.
+  const mx=0.25*W/view.scale, my=0.25*H/view.scale;
+  view.cx=Math.max(-mx,Math.min(w+mx,view.cx));
+  view.cy=Math.max(-my,Math.min(h+my,view.cy));
+  return view;
+}
+function chartZoomAt(view,px,py,W,H,w,h,factor){
+  // Zoom keeping the source point under (px,py) fixed on screen.
+  const sx=view.cx+(px-W/2)/view.scale;
+  const sy=view.cy+(py-H/2)/view.scale;
+  view.scale*=factor;
+  chartClampView(view,W,H,w,h);
+  view.cx=sx-(px-W/2)/view.scale;
+  view.cy=sy-(py-H/2)/view.scale;
+  chartClampView(view,W,H,w,h);
+  return view;
+}
+function chartVisibleTiles(view,W,H,w,h,dpr){
+  const d=chartLevelForScale(view.scale,w,h,dpr);
+  const S=TILE_PX*Math.pow(2,d);
+  const left=view.cx-W/2/view.scale, right=view.cx+W/2/view.scale;
+  const top=view.cy-H/2/view.scale, bottom=view.cy+H/2/view.scale;
+  const x0=Math.max(0,Math.floor(left/S));
+  const y0=Math.max(0,Math.floor(top/S));
+  const x1=Math.min(Math.ceil(w/S)-1,Math.floor((right-1)/S));
+  const y1=Math.min(Math.ceil(h/S)-1,Math.floor((bottom-1)/S));
+  const tiles=[];
+  for(let y=y0;y<=y1;y++) for(let x=x0;x<=x1;x++)
+    tiles.push({d,x,y});
+  return tiles;
+}
+function screenDeltaToLocal(dx,dy,deg){
+  // Inverse-rotate a screen-space pointer delta into the surface's
+  // local frame (wrapper is rotated by deg clockwise).
+  switch(((deg%360)+360)%360){
+    case 90:  return {dx:dy,  dy:-dx};
+    case 180: return {dx:-dx, dy:-dy};
+    case 270: return {dx:-dy, dy:dx};
+    default:  return {dx, dy};
+  }
+}
+function localPointFromScreen(px,py,W,H,deg){
+  // Pointer position relative to stage center -> surface-local px
+  // coordinates (surface is W x H local, swapped on screen at
+  // 90/270, centered in the stage).
+  const d=screenDeltaToLocal(px,py,deg);
+  const odd=(deg%180!==0);
+  return {x:d.dx+(odd?H:W)/2, y:d.dy+(odd?W:H)/2};
+}
+/*/CHARTMATH*/
+
+// Tile image cache: url -> {img, loaded}.  Bounded FIFO; tiles the
+// browser has are also HTTP-cached immutable, so a re-request is
+// cheap even after eviction here.
+const tileCache=new Map();
+function tileImage(server,d,x,y,onload){
+  const url='/tile/'+server+'/'+d+'/'+x+'/'+y+'.jpg';
+  let e=tileCache.get(url);
+  if(!e){
+    e={img:new Image(), loaded:false};
+    e.img.onload=()=>{ e.loaded=true; onload(); };
+    e.img.src=url;
+    tileCache.set(url,e);
+    if(tileCache.size>384){
+      for(const k of tileCache.keys()){
+        if(k!==url){ tileCache.delete(k); break; }
+      }
+    }
+  }
+  return e;
+}
+function chartViewFor(f,W,H){
+  let v=chartViews[f.server];
+  if(!v){
+    v={cx:f.w/2, cy:f.h/2, scale:chartFitScale(W,H,f.w,f.h)};
+    chartViews[f.server]=v;
+  }
+  return chartClampView(v,W,H,f.w,f.h);
+}
+function drawChart(entry){
+  const f=entry.f, surf=entry.surf;
+  if(!surf) return;
+  const W=surf.clientWidth, H=surf.clientHeight;
+  if(!W||!H) return;
+  const dpr=window.devicePixelRatio||1;
+  for(const cv of [entry.canvas, entry.overlay]){
+    if(cv.width!==Math.round(W*dpr)||cv.height!==Math.round(H*dpr)){
+      cv.width=Math.round(W*dpr); cv.height=Math.round(H*dpr);
+      cv.style.width=W+'px'; cv.style.height=H+'px';
+    }
+  }
+  const view=chartViewFor(f,W,H);
+  const ctx=entry.canvas.getContext('2d');
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+  ctx.fillStyle='#05070a'; ctx.fillRect(0,0,W,H);
+  // Chart paper bounds (placeholder while tiles stream in).
+  const bx=(0-view.cx)*view.scale+W/2, by=(0-view.cy)*view.scale+H/2;
+  ctx.fillStyle='#e9e4d8';
+  ctx.fillRect(bx,by,f.w*view.scale,f.h*view.scale);
+  ctx.imageSmoothingEnabled=true;
+  for(const t of chartVisibleTiles(view,W,H,f.w,f.h,dpr)){
+    const S=TILE_PX*Math.pow(2,t.d);
+    const sx=t.x*S, sy=t.y*S;
+    const sw=Math.min(S,f.w-sx), sh=Math.min(S,f.h-sy);
+    const dx=(sx-view.cx)*view.scale+W/2;
+    const dy=(sy-view.cy)*view.scale+H/2;
+    const e=tileImage(f.server,t.d,t.x,t.y,()=>{
+      if(pool.get(f.server)===entry &&
+         flat[cur] && flat[cur].server===f.server) drawChart(entry);
+    });
+    if(e.loaded)
+      ctx.drawImage(e.img,dx,dy,sw*view.scale,sh*view.scale);
+  }
+  // Overlay layer: cleared each draw; bearing/distance lines and
+  // labels will draw here in source-pixel coordinates using the
+  // same transform (origin at chart 0,0, unit = source px).
+  const octx=entry.overlay.getContext('2d');
+  octx.setTransform(dpr,0,0,dpr,0,0);
+  octx.clearRect(0,0,W,H);
+  entry.overlayTransform={view:{...view},W,H};
+}
+function attachChartGestures(entry){
+  const f=entry.f, surf=entry.surf;
+  const pointers=new Map();
+  let pinch=null, saveTimer=null;
+  const persist=()=>{
+    clearTimeout(saveTimer);
+    saveTimer=setTimeout(saveOrder,250);
+  };
+  const localPt=e=>{
+    const stage=$('stage').getBoundingClientRect();
+    return localPointFromScreen(
+      e.clientX-(stage.left+stage.width/2),
+      e.clientY-(stage.top+stage.height/2),
+      stage.width,stage.height,rotations[f.server]||0);
+  };
+  surf.addEventListener('pointerdown',e=>{
+    surf.setPointerCapture(e.pointerId);
+    pointers.set(e.pointerId,{x:e.clientX,y:e.clientY});
+    if(pointers.size===2){
+      const [a,b]=[...pointers.values()];
+      pinch={dist:Math.hypot(a.x-b.x,a.y-b.y),
+             mid:{x:(a.x+b.x)/2,y:(a.y+b.y)/2}};
+    }
+    e.preventDefault();
+  });
+  surf.addEventListener('pointermove',e=>{
+    if(!pointers.has(e.pointerId)) return;
+    const prev=pointers.get(e.pointerId);
+    pointers.set(e.pointerId,{x:e.clientX,y:e.clientY});
+    const W=surf.clientWidth,H=surf.clientHeight;
+    const view=chartViewFor(f,W,H);
+    if(pointers.size===2&&pinch){
+      const [a,b]=[...pointers.values()];
+      const dist=Math.hypot(a.x-b.x,a.y-b.y);
+      const mid={x:(a.x+b.x)/2,y:(a.y+b.y)/2};
+      const lp=localPt({clientX:mid.x,clientY:mid.y});
+      if(pinch.dist>0)
+        chartZoomAt(view,lp.x,lp.y,W,H,f.w,f.h,dist/pinch.dist);
+      const dm=screenDeltaToLocal(mid.x-pinch.mid.x,
+                                  mid.y-pinch.mid.y,
+                                  rotations[f.server]||0);
+      view.cx-=dm.dx/view.scale; view.cy-=dm.dy/view.scale;
+      chartClampView(view,W,H,f.w,f.h);
+      pinch={dist,mid};
+    }else if(pointers.size===1){
+      const d=screenDeltaToLocal(e.clientX-prev.x,e.clientY-prev.y,
+                                 rotations[f.server]||0);
+      view.cx-=d.dx/view.scale; view.cy-=d.dy/view.scale;
+      chartClampView(view,W,H,f.w,f.h);
+    }
+    drawChart(entry); persist();
+  });
+  const up=e=>{
+    pointers.delete(e.pointerId);
+    if(pointers.size<2) pinch=null;
+    saveOrder();
+  };
+  surf.addEventListener('pointerup',up);
+  surf.addEventListener('pointercancel',up);
+  surf.addEventListener('wheel',e=>{
+    e.preventDefault();
+    const W=surf.clientWidth,H=surf.clientHeight;
+    const view=chartViewFor(f,W,H);
+    const lp=localPt(e);
+    chartZoomAt(view,lp.x,lp.y,W,H,f.w,f.h,
+                Math.exp(-e.deltaY*0.0015));
+    drawChart(entry); persist();
+  },{passive:false});
+  surf.addEventListener('dblclick',e=>{
+    e.preventDefault();
+    const W=surf.clientWidth,H=surf.clientHeight;
+    const view=chartViewFor(f,W,H);
+    const lp=localPt(e);
+    chartZoomAt(view,lp.x,lp.y,W,H,f.w,f.h,e.shiftKey?0.5:2);
+    drawChart(entry); saveOrder();
+  });
+}
 function ensurePage(f){
   // One iframe per visited page, kept alive hidden.  Returning to a
   // page never touches its src, so the PDF viewer's zoom and pan
@@ -925,14 +1506,29 @@ function ensurePage(f){
     wrap.className='pagewrap';
     const rot=document.createElement('div');
     rot.className='rotwrap';
-    const iframe=document.createElement('iframe');
-    iframe.title=f.label;
-    iframe.src=pageSrc(f.server);
-    rot.appendChild(iframe); wrap.appendChild(rot);
+    let iframe=null, surf=null, canvas=null, overlay=null;
+    if(f.tiled){
+      // Sectional/enroute: tiled pan/zoom surface, not the PDF
+      // iframe (native PDF viewer cannot render a 24000px chart
+      // readably — Dec 26, 2026, GmI01-verified).
+      surf=document.createElement('div');
+      surf.className='chartsurf';
+      canvas=document.createElement('canvas');
+      overlay=document.createElement('canvas');
+      surf.appendChild(canvas); surf.appendChild(overlay);
+      rot.appendChild(surf);
+    }else{
+      iframe=document.createElement('iframe');
+      iframe.title=f.label;
+      iframe.src=pageSrc(f.server);
+      rot.appendChild(iframe);
+    }
+    wrap.appendChild(rot);
     $('pool').appendChild(wrap);
-    entry={wrap, rot, iframe,
+    entry={wrap, rot, iframe, surf, canvas, overlay, f,
            pinned: f.kind==='sectional' || f.kind==='enroute',
            lastUsed:0};
+    if(surf) attachChartGestures(entry);
     pool.set(f.server, entry);
   }
   entry.lastUsed=++poolClock;
@@ -976,6 +1572,7 @@ function applyRotation(){
       'deg) scale('+s+')';
   }
   $('rotate').innerHTML='\u27f3 Rotate'+(deg?' '+deg+'\u00b0':'');
+  if(entry && entry.surf) drawChart(entry);
 }
 function rotatePage(reset){
   if(!flat.length) return;
@@ -986,7 +1583,17 @@ function rotatePage(reset){
 }
 function zoomPage(delta){
   if(!flat.length) return;
-  const server=flat[cur].server;
+  const f=flat[cur], server=f.server;
+  if(f.tiled){
+    const entry=pool.get(server);
+    if(entry && entry.surf){
+      const W=entry.surf.clientWidth,H=entry.surf.clientHeight;
+      const view=chartViewFor(f,W,H);
+      chartZoomAt(view,W/2,H/2,W,H,f.w,f.h,delta>0?1.4:1/1.4);
+      drawChart(entry); saveOrder(); show(cur,true,true);
+    }
+    return;
+  }
   const z=Math.max(25,Math.min(400,pageZoom(server)+delta));
   if(z===pageZoom(server)) return;
   if(z===100) delete zooms[server]; else zooms[server]=z;
@@ -1011,8 +1618,14 @@ function show(i, keepView, noScroll){
     'current', srv===flat[cur].server));
   applyRotation();
   const visible=flat.filter(f=>!tucked.has(f.server));
-  const z=pageZoom(flat[cur].server);
-  const zlabel=z!==100?' \u00b7 '+z+'%':'';
+  let zlabel='';
+  if(flat[cur].tiled){
+    const v=chartViews[flat[cur].server];
+    if(v) zlabel=' \u00b7 '+Math.round(v.scale*100)+'%';
+  }else{
+    const z=pageZoom(flat[cur].server);
+    zlabel=z!==100?' \u00b7 '+z+'%':'';
+  }
   // Position stays sane even when the current page is tucked and
   // its section has left the rail: name it, don't count it.
   $('pos').textContent = tucked.has(flat[cur].server)
@@ -1071,11 +1684,12 @@ def make_handler(packet, sections, args):
         def log_message(self, fmt, *a):  # keep the terminal quiet
             pass
 
-        def send_bytes(self, body, ctype, status=200):
+        def send_bytes(self, body, ctype, status=200,
+                       cache="no-store"):
             self.send_response(status)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("Cache-Control", cache)
             self.end_headers()
             self.wfile.write(body)
 
@@ -1085,6 +1699,33 @@ def make_handler(packet, sections, args):
             if self.path == "/api/packet.json":
                 return self.send_bytes(json.dumps(packet).encode(),
                                        "application/json")
+            if self.path.startswith("/tile/"):
+                # /tile/<server>/<level>/<x>/<y>.jpg — pyramid tile
+                # from the chart raster the server holds.  Tiles
+                # are immutable for a given edition+packet, so let
+                # the browser cache them hard.
+                try:
+                    parts = self.path.split("/")
+                    idx = int(parts[2]); level = int(parts[3])
+                    tx = int(parts[4])
+                    ty = int(parts[5].rsplit(".", 1)[0])
+                    item = flat[idx]
+                except (ValueError, IndexError):
+                    return self.send_error(404)
+                src = item.get("source")
+                if src is None:
+                    return self.send_error(404)
+                try:
+                    data = src.tile(level, tx, ty)
+                except Exception as e:  # never drop the connection
+                    return self.send_bytes(
+                        ("Tile failed: %s" % e).encode(),
+                        "text/plain; charset=utf-8", status=500)
+                if data is None:
+                    return self.send_error(404)
+                return self.send_bytes(
+                    data, "image/jpeg",
+                    cache="public, max-age=31536000, immutable")
             if self.path.startswith("/page/"):
                 try:
                     idx = int(self.path.split("/")[2].split("#")[0])

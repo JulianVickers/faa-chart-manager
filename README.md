@@ -154,20 +154,41 @@ home/airport Wi-Fi. No CDN or external assets: it works offline.
 Expired editions refuse to serve, same rule as the printed packet;
 `--allow-expired` serves watermarked for ground study.
 
-Enroute charts are GeoTIFFs (~24000×8000 px at 400 dpi) converted to
-a one-page PDF on first view. Everything defaults to **native
-resolution, no cap** (`--enroute-max-px 0`) — max res first while
-developing, RAM budget after; a native chart is a ~576 MB raw RGB
-decode in the browser per pinned chart, so pass a cap (e.g.
-`--enroute-max-px 16000`, or 6000 for a print-sized packet) if
-memory complains. Either way the PDF
-page keeps the chart's true physical size, so a given zoom % means
-the same thing at every cap, and the conversion is encoded JPEG
-quality 95 with no chroma subsampling (the defaults smear thin
-colored linework). Each conversion prints one terminal line —
-source px → output px, cap, file size — so the flag's effect is
-confirmable at a glance; changing the flag needs a viewer restart,
-since conversions are cached per server process.
+**Sectional and enroute charts render as tiles, not PDFs.** Dec 26,
+2026 field result: even a native-resolution enroute chart
+(24000×8000, JPEG q95 4:4:4, 45.9 MB, terminal-verified) was
+unreadable zoomed in the browser's native PDF viewer — the PDF
+plugin is the bottleneck for huge rasters, not the pixels. So the
+viewer holds the chart raster server-side (enroute: the GeoTIFF
+inside the ZIP; sectional: the raster embedded in the FAA PDF,
+extracted via pypdf with a stdlib fallback for DCTDecode/
+JPXDecode/FlateDecode) and serves 512px JPEG tiles from a
+power-of-two pyramid (`/tile/<page>/<level>/<x>/<y>.jpg`, level 0 =
+full resolution). The client is a pan/zoom canvas — drag to pan,
+wheel zooms to the cursor, pinch, double-click steps, `+`/`-` zoom
+the center, `r` rotates — requesting only viewport tiles at the
+level matching screen density. Center+scale persist per chart in
+the same localStorage record as order/tucks/rotation: flip to a
+plate and back, or reload, and the chart is exactly where you left
+it. Zoom runs from fit-whole-chart to 2× native. If a sectional's
+raster cannot be extracted, that page falls back to the PDF iframe
+and the terminal says why. Airport plates and supplements remain
+documents in the keep-alive PDF pool.
+
+Memory, honestly: the decoded source stays resident server-side —
+~576 MB for a native enroute chart, similar order for a sectional.
+That is the max-res-first ruling; the terminal log line at startup
+states each chart's dimensions and decoded size. The canvas carries
+an overlay layer in source-pixel coordinates — that is where
+bearing/distance measurement will hook in, once georeferencing
+(GeoTIFF tags / world file, logged at startup when present) is
+wired to it.
+
+For `kneeboard.py` packets, enroute GeoTIFFs still convert to a
+one-page PDF, defaulting to **native resolution, no cap**
+(`--enroute-max-px 0`); pass a cap (e.g. 6000) for a print-sized
+packet. The PDF page keeps the chart's true physical size at every
+cap, encoded JPEG quality 95 with no chroma subsampling.
 
 ## Scheduling on a NAS
 
