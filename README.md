@@ -161,8 +161,13 @@ unreadable zoomed in the browser's native PDF viewer — the PDF
 plugin is the bottleneck for huge rasters, not the pixels. So the
 viewer holds the chart raster server-side (enroute: the GeoTIFF
 inside the ZIP; sectional: the raster embedded in the FAA PDF,
-extracted via pypdf with a stdlib fallback for DCTDecode/
-JPXDecode/FlateDecode) and serves 512px JPEG tiles from a
+extracted by a stdlib PDF scan — array/indirect colorspaces
+(ICCBased, Indexed, CalRGB/Lab, device), soft masks composited
+over paper white, FlateDecode PNG-predictor streams decoded
+through libpng without copying the ~92 MB compressed stream;
+pypdf is the fallback, its documented 75 MB stream limits
+raised for the local chart file) and serves 512px JPEG tiles
+from a
 power-of-two pyramid (`/tile/<page>/<level>/<x>/<y>.jpg`, level 0 =
 full resolution). The client is a pan/zoom canvas — drag to pan,
 wheel zooms to the cursor, pinch, double-click steps, `+`/`-` zoom

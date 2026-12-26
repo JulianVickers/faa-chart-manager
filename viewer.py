@@ -237,129 +237,730 @@ def open_enroute_source(target, edition_iso, chart):
 
 
 def _pdf_image_via_pypdf(path):
-    """Largest embedded raster via pypdf; (img, info) or raise."""
+    """Largest embedded raster via pypdf; (img, info) or raise.
+
+    Fallback only (stdlib path is primary now): pypdf's default
+    75 MB declared-stream / zlib-output limits reject real FAA
+    sectionals (Atlanta: 92,580,161-byte stream, ~666 MB raw).
+    Those limits are documented, user-adjustable constants in
+    pypdf.filters (Security docs), not private internals; raise
+    them for this local, trusted chart file and restore after.
+    """
     from pypdf import PdfReader
-    reader = PdfReader(path)
-    best, infos = None, []
-    for page in reader.pages:
-        for im in page.images:
-            try:
-                pil = im.image
-            except Exception as e:
-                infos.append("%s: decode failed %s" % (im.name, e))
+    saved = {}
+    try:
+        from pypdf import filters as _pf
+        for name in ("MAX_DECLARED_STREAM_LENGTH",
+                     "ZLIB_MAX_OUTPUT_LENGTH"):
+            if hasattr(_pf, name):
+                saved[name] = getattr(_pf, name)
+                setattr(_pf, name, 2_000_000_000)
+    except Exception:
+        _pf = None
+    try:
+        reader = PdfReader(path)
+        best, infos = None, []
+        for page in reader.pages:
+            for im in page.images:
+                try:
+                    pil = im.image
+                except Exception as e:
+                    infos.append("%s: decode failed %s" % (im.name, e))
+                    continue
+                infos.append("%s %dx%d mode %s" % (
+                    im.name, pil.size[0], pil.size[1], pil.mode))
+                score = (pil.size[0] * pil.size[1],
+                         len(pil.getbands()))
+                if best is None or score > best[0]:
+                    best = (score, pil)
+        if best is None:
+            raise RuntimeError("pypdf found no decodable images (%s)"
+                               % "; ".join(infos))
+        return best[1], infos
+    finally:
+        if _pf is not None:
+            for name, val in saved.items():
+                setattr(_pf, name, val)
+
+
+# --- Minimal PDF object scan for embedded chart rasters -----------
+# FAA sectional PDFs carry the chart as one (or two: image + soft
+# mask) huge FlateDecode image XObjects whose /ColorSpace is an
+# array ([/ICCBased n 0 R]) or an indirect reference — the old
+# regex only recognized /ColorSpace /Name, hence "?" in the log
+# and a PDF-iframe fallback on the real Atlanta sectional
+# (17934x12375, Dec 26, 2026).  This scanner parses indirect
+# objects properly enough for image extraction: balanced dicts,
+# indirect /Length and /ColorSpace, array colorspaces, /SMask.
+# The file is mmap'd and streams are memoryview slices, so a
+# 92 MB compressed stream is never copied just to be decoded.
+
+def _pdf_token(data, pos):
+    """One PDF token at pos -> (token_bytes, end_pos)."""
+    n = len(data)
+    while pos < n and bytes(data[pos:pos + 1]).isspace():
+        pos += 1
+    if pos >= n:
+        return b"", pos
+    two = bytes(data[pos:pos + 2])
+    if two == b"<<":
+        end = _pdf_dict_end(data, pos)
+        return bytes(data[pos:end]), end
+    c = bytes(data[pos:pos + 1])
+    if c == b"[":
+        depth, i = 0, pos
+        while i < n:
+            ch = bytes(data[i:i + 1])
+            if ch == b"(":
+                _, i = _pdf_token(data, i)
                 continue
-            infos.append("%s %dx%d mode %s"
-                         % (im.name, pil.size[0], pil.size[1], pil.mode))
-            if best is None or pil.size[0] * pil.size[1] > \
-                    best.size[0] * best.size[1]:
-                best = pil
-    if best is None:
-        raise RuntimeError("pypdf found no decodable images (%s)"
-                           % "; ".join(infos))
-    return best, infos
+            if bytes(data[i:i + 2]) == b"<<":
+                i = _pdf_dict_end(data, i)
+                continue
+            if ch == b"[":
+                depth += 1
+            elif ch == b"]":
+                depth -= 1
+                if depth == 0:
+                    return bytes(data[pos:i + 1]), i + 1
+            i += 1
+        return bytes(data[pos:]), n
+    if c == b"(":
+        depth, i = 0, pos
+        while i < n:
+            ch = data[i]
+            if ch == 0x5C:  # backslash escape
+                i += 2
+                continue
+            if ch == 0x28:
+                depth += 1
+            elif ch == 0x29:
+                depth -= 1
+                if depth == 0:
+                    return bytes(data[pos:i + 1]), i + 1
+            i += 1
+        return bytes(data[pos:]), n
+    if c == b"<":
+        m = re.search(rb">", data[pos:])
+        end = pos + m.start() if m else -1
+        end = n if end < 0 else end + 1
+        return bytes(data[pos:end]), end
+    if c == b"/":
+        m = re.match(rb"/[^\s<>\[\]{}/%()]+", bytes(data[pos:pos + 128]))
+        return m.group(0), pos + len(m.group(0))
+    m = re.match(rb"(\d+)\s+(\d+)\s+R\b", bytes(data[pos:pos + 64]))
+    if m:
+        return m.group(0), pos + len(m.group(0))
+    m = re.match(rb"[^\s<>\[\]{}/%()]+", bytes(data[pos:pos + 128]))
+    if m:
+        return m.group(0), pos + len(m.group(0))
+    return c, pos + 1
 
 
-def _unfilter_png_rows(raw, w, h, bpp):
-    """Undo PNG predictors (PDF FlateDecode Predictor >= 10)."""
+def _pdf_dict_end(data, pos):
+    """Index just past the >> matching the << at pos."""
+    depth, i, n = 0, pos, len(data)
+    while i < n:
+        two = bytes(data[i:i + 2])
+        if two == b"<<":
+            depth += 1
+            i += 2
+        elif two == b">>":
+            depth -= 1
+            i += 2
+            if depth == 0:
+                return i
+        elif data[i] == 0x28:  # literal string: skip balanced
+            _, i = _pdf_token(data, i)
+        elif data[i] == 0x25:  # comment to end of line
+            m = re.search(rb"\n", data[i:])
+            i = n if m is None else i + m.start() + 1
+        else:
+            i += 1
+    return n
+
+
+def _pdf_value(d, key):
+    """Raw value token bytes for /key in dict bytes d, or None."""
+    for m in re.finditer(rb"/" + key + rb"(?![A-Za-z0-9])", d):
+        tok, _ = _pdf_token(d, m.end())
+        if tok:
+            return tok
+    return None
+
+
+def _pdf_ref(tok):
+    m = re.fullmatch(rb"(\d+)\s+\d+\s+R", tok or b"")
+    return int(m.group(1)) if m else None
+
+
+def _pdf_num(d, key, objects):
+    tok = _pdf_value(d, key)
+    if tok is None:
+        return None
+    ref = _pdf_ref(tok)
+    if ref is not None:
+        body = objects.get(ref, (None, None, b""))[2] or b""
+        tok = body.strip()
+    try:
+        return int(float(tok))
+    except ValueError:
+        return None
+
+
+def _pdf_string_bytes(tok):
+    """Decode a PDF literal/hex string token to bytes."""
+    if tok.startswith(b"<"):
+        hexs = re.sub(rb"\s+", b"", tok[1:-1])
+        if len(hexs) % 2:
+            hexs += b"0"
+        return bytes.fromhex(hexs.decode("ascii"))
+    body, out, i = tok[1:-1], bytearray(), 0
+    escapes = {ord("n"): 10, ord("r"): 13, ord("t"): 9,
+               ord("b"): 8, ord("f"): 12, ord("("): 40,
+               ord(")"): 41, ord("\\"): 92}
+    while i < len(body):
+        c = body[i]
+        if c == 0x5C and i + 1 < len(body):
+            nxt = body[i + 1]
+            if nxt in escapes:
+                out.append(escapes[nxt])
+                i += 2
+            elif 48 <= nxt <= 55:  # up to 3 octal digits
+                j = i + 1
+                while j < min(i + 4, len(body)) and \
+                        48 <= body[j] <= 55:
+                    j += 1
+                out.append(int(body[i + 1:j], 8) & 0xFF)
+                i = j
+            elif nxt in (10, 13):  # line continuation
+                i += 2
+                if nxt == 13 and i < len(body) and body[i] == 10:
+                    i += 1
+            else:
+                out.append(nxt)
+                i += 2
+        else:
+            out.append(c)
+            i += 1
+    return bytes(out)
+
+
+def _pdf_array_items(tok):
+    """Top-level tokens inside a [...] array token."""
+    items, pos = [], 1
+    while pos < len(tok):
+        while pos < len(tok) and tok[pos:pos + 1].isspace():
+            pos += 1
+        if pos >= len(tok) or tok[pos:pos + 1] == b"]":
+            break
+        item, pos = _pdf_token(tok, pos)
+        if not item:
+            break
+        items.append(item)
+    return items
+
+
+def _pdf_objects(mm):
+    """{objnum: (dict_bytes|None, stream_memoryview|None, body)}.
+
+    Streams are located by /Length (direct or indirect) when
+    available so fake "obj" patterns inside compressed data are
+    skipped; otherwise by the next endstream marker.
+    """
+    mv = memoryview(mm)
+    int_objects = {}
+    for m in re.finditer(
+            rb"(?<!\d)(\d+)\s+\d+\s+obj\s*(\d+)\s*endobj", mv):
+        int_objects[int(m.group(1))] = int(m.group(2))
+    objects, covered = {}, -1
+    for m in re.finditer(rb"(?<!\d)(\d+)\s+\d+\s+obj\b", mv):
+        if m.start() < covered:
+            continue  # inside a stream we already spanned
+        num, pos = int(m.group(1)), m.end()
+        while pos < len(mv) and bytes(mv[pos:pos + 1]).isspace():
+            pos += 1
+        d, stream, body = None, None, b""
+        if bytes(mv[pos:pos + 2]) == b"<<":
+            end = _pdf_dict_end(mv, pos)
+            d = bytes(mv[pos:end])
+            pos = end
+            while pos < len(mv) and bytes(mv[pos:pos + 1]).isspace():
+                pos += 1
+            if bytes(mv[pos:pos + 6]) == b"stream":
+                start = pos + 6
+                if bytes(mv[start:start + 2]) == b"\r\n":
+                    start += 2
+                elif mv[start:start + 1] in (b"\n", b"\r"):
+                    start += 1
+                length = None
+                ltok = _pdf_value(d, b"Length")
+                ref = _pdf_ref(ltok)
+                if ref is not None:
+                    length = int_objects.get(ref)
+                elif ltok is not None:
+                    try:
+                        length = int(ltok)
+                    except ValueError:
+                        length = None
+                if length is not None and \
+                        start + length <= len(mv):
+                    stream = mv[start:start + length]
+                    covered = start + length
+                else:
+                    epos = mm.find(b"endstream", start)
+                    if epos < 0:
+                        epos = len(mv)
+                    stop = epos
+                    while stop > start and \
+                            mv[stop - 1:stop] in (b"\r", b"\n"):
+                        stop -= 1
+                    stream = mv[start:stop]
+                    covered = epos
+            else:
+                body = d
+        else:
+            epos = mm.find(b"endobj", pos, pos + 2_000_000)
+            body = bytes(mv[pos:epos if epos >= 0 else pos])
+        objects[num] = (d, stream, body)
+    return objects
+
+
+def _colorspace(tok, objects, depth=0):
+    """(mode, palette_rgb|None, description, components).
+
+    mode is a Pillow mode or None when undecodable.  Handles
+    device names, [/ICCBased ref] by profile /N, [/Indexed base
+    hival lookup] with string/hex/stream lookup, CalRGB/CalGray,
+    Lab, Separation (approximated as gray).  The description is
+    for the startup log — real structure, never '?'.
+    """
+    if tok is None:
+        return None, None, "absent", 0
+    ref = _pdf_ref(tok)
+    if ref is not None:
+        if depth > 4 or ref not in objects:
+            return None, None, "ref %d unresolved" % ref, 0
+        d, stream, body = objects[ref]
+        inner = body.strip() if body else (d or b"")
+        mode, pal, desc, comp = _colorspace(inner, objects,
+                                             depth + 1)
+        return mode, pal, "obj%d:%s" % (ref, desc), comp
+    if tok.startswith(b"/"):
+        name = tok[1:].decode("latin1")
+        mode = {"DeviceRGB": "RGB", "RGB": "RGB",
+                "DeviceGray": "L", "G": "L",
+                "DeviceCMYK": "CMYK", "CMYK": "CMYK"}.get(name)
+        comp = {"RGB": 3, "L": 1, "CMYK": 4}.get(mode, 0)
+        return mode, None, name, comp
+    if tok.startswith(b"["):
+        items = _pdf_array_items(tok)
+        if not items:
+            return None, None, "empty array", 0
+        head = items[0][1:].decode("latin1") \
+            if items[0].startswith(b"/") else "?"
+        if head == "ICCBased" and len(items) > 1:
+            pref = _pdf_ref(items[1])
+            pd = objects.get(pref, (None, None, b""))[0] or b""
+            n = _pdf_num(pd, b"N", objects)
+            alt = _pdf_value(pd, b"Alternate")
+            mode = {1: "L", 3: "RGB", 4: "CMYK"}.get(n)
+            if mode is None and alt is not None:
+                mode, _, _, n = _colorspace(alt, objects, depth + 1)
+            return mode, None, "ICCBased N=%s alt=%s" % (
+                n, alt.decode("latin1") if alt else "-"), n or 0
+        if head in ("Indexed", "I") and len(items) > 3:
+            bmode, _, bdesc, bcomp = _colorspace(
+                items[1], objects, depth + 1)
+            lookup_tok = items[3]
+            lref = _pdf_ref(lookup_tok)
+            if lref is not None:
+                _, lstream, lbody = objects.get(
+                    lref, (None, None, b""))
+                lookup = bytes(lstream) if lstream is not None \
+                    else _pdf_string_bytes(lbody.strip())
+            else:
+                lookup = _pdf_string_bytes(lookup_tok)
+            if bmode is None or not bcomp:
+                return None, None, "Indexed base %s" % bdesc, 1
+            # Expand lookup entries to an RGB palette for Pillow.
+            entries = [lookup[i:i + bcomp]
+                       for i in range(0, len(lookup) - bcomp + 1,
+                                      bcomp)][:256]
+            if bmode == "RGB":
+                pal = b"".join(entries)
+            elif bmode == "L":
+                pal = b"".join(bytes((e[0], e[0], e[0]))
+                               for e in entries)
+            else:  # CMYK / LAB entries via a 1-row Pillow image
+                strip = _pil().Image.frombytes(
+                    bmode, (len(entries), 1), b"".join(entries))
+                pal = strip.convert("RGB").tobytes()
+            pal = pal[:768].ljust(768, b"\x00")
+            return "P", pal, "Indexed base=%s entries=%d" % (
+                bdesc, len(entries)), 1
+        if head == "CalRGB":
+            return "RGB", None, "CalRGB", 3
+        if head == "CalGray":
+            return "L", None, "CalGray", 1
+        if head == "Lab":
+            return "LAB", None, "Lab", 3
+        if head == "Separation":
+            return "L", None, "Separation (gray approx)", 1
+        return None, None, "%s array" % head, 0
+    return None, None, tok[:40].decode("latin1"), 0
+
+
+class _ConcatReader(io.RawIOBase):
+    """Seekable reader over concatenated bytes/memoryview parts.
+
+    Lets Pillow's PNG decoder consume a PDF FlateDecode stream
+    in place (mmap slice) without copying ~92 MB of compressed
+    data into a bytes object first.
+    """
+
+    def __init__(self, parts):
+        self.parts = [memoryview(p) for p in parts]
+        self.lengths = [len(p) for p in self.parts]
+        self.total = sum(self.lengths)
+        self.pos = 0
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def tell(self):
+        return self.pos
+
+    def seek(self, offset, whence=io.SEEK_SET):
+        if whence == io.SEEK_SET:
+            self.pos = offset
+        elif whence == io.SEEK_CUR:
+            self.pos += offset
+        else:
+            self.pos = self.total + offset
+        self.pos = max(0, min(self.total, self.pos))
+        return self.pos
+
+    def readinto(self, b):
+        want, done = len(b), 0
+        skip = self.pos
+        for part, plen in zip(self.parts, self.lengths):
+            if done >= want:
+                break
+            if skip >= plen:
+                skip -= plen
+                continue
+            take = min(plen - skip, want - done)
+            b[done:done + take] = part[skip:skip + take]
+            done += take
+            skip = 0
+        self.pos += done
+        return done
+
+
+def _png_wrap(stream, w, h, mode, palette):
+    """Decode PNG-predictor Flate data via libpng, in place.
+
+    A PDF FlateDecode stream with Predictor >= 10 is byte-for-
+    byte a PNG IDAT payload (zlib of filter-byte-prefixed rows),
+    so wrap it in PNG chunks and let Pillow/libpng unfilter in
+    C — no Python row loop over ~666 MB, no decoded copy.
+    """
+    import struct
+    color_type = {"L": 0, "RGB": 2, "P": 3}[mode]
+
+    def chunk(kind, data):
+        crc = zlib.crc32(kind)
+        crc = zlib.crc32(data, crc) & 0xFFFFFFFF
+        return (struct.pack(">I", len(data)) + kind, data,
+                struct.pack(">I", crc))
+
+    parts = [b"\x89PNG\r\n\x1a\n"]
+    parts += chunk(b"IHDR", struct.pack(
+        ">IIBBBBB", w, h, 8, color_type, 0, 0, 0))
+    if mode == "P" and palette:
+        parts += chunk(b"PLTE", palette)
+    parts += chunk(b"IDAT", stream)
+    parts += chunk(b"IEND", b"")
+    img = _pil().Image.open(_ConcatReader(parts))
+    img.load()
+    return img
+
+
+def _swar_add(a, b):
+    """Per-byte (a+b) mod 256 for equal-length bytes, via big ints."""
+    n = len(a)
+    x = int.from_bytes(a, "big")
+    y = int.from_bytes(b, "big")
+    mask7 = int.from_bytes(b"\x7f" * n, "big")
+    mask8 = int.from_bytes(b"\x80" * n, "big")
+    r = ((x & mask7) + (y & mask7)) ^ ((x ^ y) & mask8)
+    return r.to_bytes(n, "big")
+
+
+def _unfilter_rows(buf, w, h, bpp, predictor):
+    """Undo PNG/TIFF predictors in a bytearray, compacting rows.
+
+    buf holds h rows of (1 filter byte + w*bpp) for predictor
+    >= 10, or w*bpp for predictor 2 (TIFF horizontal).  Returns
+    a memoryview of the first w*h*bpp bytes.  Filters 0/1/2 use
+    SWAR big-int adds (C speed); 3/4 fall back to a Python loop
+    — only reached for modes PNG-wrapping cannot take (CMYK,
+    Lab), since L/RGB/P go through libpng.
+    """
     stride = w * bpp
-    out = bytearray()
-    prev = bytearray(stride)
-    pos = 0
-    for _ in range(h):
-        ft = raw[pos]; pos += 1
-        row = bytearray(raw[pos:pos + stride]); pos += stride
+    prev = bytes(stride)
+    src = 0
+    for row_i in range(h):
+        if predictor >= 10:
+            ft = buf[src]
+            src += 1
+        else:
+            ft = 1  # TIFF predictor 2 == Sub on every row
+        row = bytes(buf[src:src + stride])
+        src += stride
         if ft == 1:
-            for i in range(bpp, stride):
-                row[i] = (row[i] + row[i - bpp]) & 0xFF
+            shift = bpp
+            while shift < stride:
+                row = _swar_add(
+                    row, b"\x00" * shift + row[:-shift])
+                shift *= 2
         elif ft == 2:
+            row = _swar_add(row, prev)
+        elif ft in (3, 4):
+            r = bytearray(row)
             for i in range(stride):
-                row[i] = (row[i] + prev[i]) & 0xFF
-        elif ft == 3:
-            for i in range(stride):
-                left = row[i - bpp] if i >= bpp else 0
-                row[i] = (row[i] + ((left + prev[i]) >> 1)) & 0xFF
-        elif ft == 4:
-            for i in range(stride):
-                a = row[i - bpp] if i >= bpp else 0
+                a = r[i - bpp] if i >= bpp else 0
                 b = prev[i]
-                c = prev[i - bpp] if i >= bpp else 0
-                p = a + b - c
-                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
-                pr = a if (pa <= pb and pa <= pc) else \
-                    (b if pb <= pc else c)
-                row[i] = (row[i] + pr) & 0xFF
+                if ft == 3:
+                    pr = (a + b) >> 1
+                else:
+                    c = prev[i - bpp] if i >= bpp else 0
+                    p = a + b - c
+                    pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                    pr = a if (pa <= pb and pa <= pc) else \
+                        (b if pb <= pc else c)
+                r[i] = (r[i] + pr) & 0xFF
+            row = bytes(r)
         elif ft != 0:
             raise RuntimeError("bad PNG row filter %d" % ft)
-        out += row
+        buf[row_i * stride:(row_i + 1) * stride] = row
         prev = row
-    return bytes(out)
+    return memoryview(buf)[:stride * h]
+
+
+def _decode_flate(stream, w, h, mode, palette, parms, objects):
+    """FlateDecode image stream -> Pillow image, memory-sensibly."""
+    predictor = _pdf_num(parms, b"Predictor", objects) or 1 \
+        if parms else 1
+    columns = _pdf_num(parms, b"Columns", objects) or w \
+        if parms else w
+    comp = len(mode) if mode != "LAB" else 3
+    if mode == "P":
+        comp = 1
+    colors = _pdf_num(parms, b"Colors", objects) if parms else None
+    if predictor >= 10 and mode in ("L", "RGB", "P") \
+            and columns == w and colors in (None, comp):
+        return _png_wrap(stream, w, h, mode, palette)
+    # Generic path: stream-decompress into one preallocated
+    # buffer (never raw+decoded+image triple copies), unfilter
+    # in place, hand to Pillow.
+    row_bytes = columns * comp
+    total = h * (row_bytes + (1 if predictor >= 10 else 0))
+    buf = bytearray(total)
+    view = memoryview(buf)
+    decomp = zlib.decompressobj()
+    filled = 0
+    step = 1 << 22
+    for off in range(0, len(stream), step):
+        chunk = decomp.decompress(
+            bytes(stream[off:off + step]), total - filled)
+        view[filled:filled + len(chunk)] = chunk
+        filled += len(chunk)
+    if filled < total:
+        chunk = decomp.flush(total - filled)
+        view[filled:filled + len(chunk)] = chunk
+        filled += len(chunk)
+    if filled < total:
+        raise RuntimeError(
+            "FlateDecode stream short: %d of %d bytes"
+            % (filled, total))
+    if predictor >= 10 or predictor == 2:
+        raw = _unfilter_rows(buf, columns, h, comp, predictor)
+    else:
+        raw = view[:w * h * comp]
+    img = _pil().Image.frombytes(mode, (w, h), bytes(raw))
+    if mode == "P" and palette:
+        img.putpalette(list(palette))
+    return img
 
 
 def _pdf_image_stdlib(path):
     """Largest embedded raster via a minimal stdlib PDF scan.
 
-    Handles the filters chart PDFs actually use: DCTDecode
-    (JPEG bytes straight to Pillow), JPXDecode (JPEG 2000, if
-    Pillow has libopenjpeg), FlateDecode (zlib raw pixels, PNG
-    predictors undone).  Anything else raises -> caller falls
-    back to the PDF iframe for that page.
+    Handles DCTDecode/JPXDecode (straight to Pillow) and
+    FlateDecode with array/indirect colorspaces (ICCBased,
+    Indexed, CalRGB/Lab, device) and PNG/TIFF predictors.
+    Soft masks are never chosen as the chart; when the chosen
+    image carries an /SMask it is composited over paper white.
+    Anything undecodable raises with per-image detail -> caller
+    falls back (pypdf, then the PDF iframe).
     """
-    with open(path, "rb") as f:
-        data = f.read()
-    best, infos = None, []
-    for m in re.finditer(rb"<<(.*?)>>\s*stream\r?\n", data, re.S):
-        d = m.group(1)
-        if b"/Subtype" not in d or b"/Image" not in d:
-            continue
-        def num(key):
-            mm = re.search(rb"/" + key + rb"\s+(\d+)", d)
-            return int(mm.group(1)) if mm else None
-        w, h = num(b"Width"), num(b"Height")
-        if not w or not h:
-            continue
-        filt = re.search(rb"/Filter\s*/(\w+)", d)
-        filt = filt.group(1).decode() if filt else "none"
-        cs = re.search(rb"/ColorSpace\s*/(\w+)", d)
-        cs = cs.group(1).decode() if cs else "?"
-        bpc = num(b"BitsPerComponent") or 8
-        length = num(b"Length")
-        start = m.end()
-        stream = data[start:start + length] if length else \
-            data[start:data.find(b"endstream", start)].rstrip(b"\r\n")
-        infos.append("%dx%d %s %s %dbpc" % (w, h, filt, cs, bpc))
-        if best is not None and w * h <= best[0] * best[1]:
-            continue
-        img = None
-        if filt in ("DCTDecode", "JPXDecode"):
-            img = _pil().Image.open(io.BytesIO(stream))
-            img.load()
-        elif filt == "FlateDecode" and bpc == 8:
-            mode = {"DeviceRGB": "RGB", "DeviceGray": "L",
-                    "DeviceCMYK": "CMYK"}.get(cs)
-            if mode is None:
+    import mmap
+    with open(path, "rb") as fh:
+        mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
+        mv = memoryview(mm)
+        objects = _pdf_objects(mm)
+        candidates, infos = [], []
+        smask_refs = set()
+        for num, (d, stream, _body) in objects.items():
+            if not d or stream is None:
                 continue
-            raw = zlib.decompress(stream)
-            pred = num(b"Predictor") or 1
-            if pred >= 10:
-                raw = _unfilter_png_rows(raw, w, h, len(mode))
-            img = _pil().Image.frombytes(mode, (w, h), raw)
-        if img is not None:
-            best = (w, h, img)
-    if best is None:
-        raise RuntimeError("no decodable image XObject (%s)"
-                           % "; ".join(infos))
-    return best[2], infos
+            if _pdf_value(d, b"Subtype") != b"/Image":
+                continue
+            ref = _pdf_ref(_pdf_value(d, b"SMask"))
+            if ref is not None:
+                smask_refs.add(ref)
+        for num, (d, stream, _body) in sorted(objects.items()):
+            if not d or stream is None:
+                continue
+            if _pdf_value(d, b"Subtype") != b"/Image":
+                continue
+            w = _pdf_num(d, b"Width", objects)
+            h = _pdf_num(d, b"Height", objects)
+            if not w or not h:
+                continue
+            ftok = _pdf_value(d, b"Filter")
+            if ftok and ftok.startswith(b"["):
+                filters = [t[1:].decode("latin1")
+                           for t in _pdf_array_items(ftok)]
+            elif ftok and ftok.startswith(b"/"):
+                filters = [ftok[1:].decode("latin1")]
+            else:
+                filters = []
+            filt = "+".join(filters) or "none"
+            cstok = _pdf_value(d, b"ColorSpace")
+            mode, palette, csdesc, comp = _colorspace(
+                cstok, objects)
+            bpc = _pdf_num(d, b"BitsPerComponent", objects) or 8
+            smask = _pdf_ref(_pdf_value(d, b"SMask"))
+            is_mask = num in smask_refs or \
+                _pdf_value(d, b"ImageMask") == b"true"
+            raw_cs = (cstok or b"absent")[:80].decode("latin1")
+            info = ("obj%d %dx%d %s cs=%s raw=%r %dbpc len=%d "
+                    "smask=%s%s" % (
+                        num, w, h, filt, csdesc, raw_cs, bpc,
+                        len(stream),
+                        "obj%d" % smask if smask else "no",
+                        " [is-mask]" if is_mask else ""))
+            infos.append(info)
+            candidates.append({
+                "num": num, "d": d, "stream": stream, "w": w,
+                "h": h, "filters": filters, "mode": mode,
+                "palette": palette, "comp": comp, "bpc": bpc,
+                "smask": smask, "is_mask": is_mask, "info": info,
+            })
+        if not candidates:
+            raise RuntimeError("no image XObjects found")
+        # Prefer non-mask, then area, then components, then
+        # stream size (two same-size layers: the richer wins;
+        # the log line above keeps both visible either way).
+        candidates.sort(key=lambda c: (
+            not c["is_mask"], c["w"] * c["h"], c["comp"],
+            len(c["stream"])), reverse=True)
+        by_num = {c["num"]: c for c in candidates}
+        errors = []
+        for cand in candidates:
+            try:
+                img = _decode_candidate(cand, objects)
+            except Exception as e:
+                errors.append("obj%d: %s" % (cand["num"], e))
+                continue
+            if cand["smask"] in by_num:
+                try:
+                    mask_c = by_num[cand["smask"]]
+                    mask = _decode_candidate(mask_c, objects)
+                    if mask.size == img.size:
+                        base = _pil().Image.new(
+                            "RGB", img.size, (255, 255, 255))
+                        base.paste(_to_rgb(img),
+                                   mask=mask.convert("L"))
+                        img = base
+                        infos.append(
+                            "composited obj%d over white with "
+                            "SMask obj%d" % (cand["num"],
+                                             cand["smask"]))
+                    else:
+                        infos.append(
+                            "SMask obj%d size %s != chart %s; "
+                            "ignored" % (cand["smask"], mask.size,
+                                         img.size))
+                except Exception as e:
+                    infos.append("SMask obj%d not composited: %s"
+                                 % (cand["smask"], e))
+            infos.append("chose obj%d" % cand["num"])
+            return img, infos
+        raise RuntimeError("no decodable image XObject (%s; %s)"
+                           % ("; ".join(infos), "; ".join(errors)))
+
+
+def _decode_candidate(cand, objects):
+    filters = cand["filters"]
+    stream = cand["stream"]
+    if len(filters) == 1 and filters[0] in (
+            "DCTDecode", "DCT", "JPXDecode"):
+        img = _pil().Image.open(io.BytesIO(bytes(stream)))
+        img.load()
+        return img
+    if filters == ["FlateDecode"] or filters == ["Fl"]:
+        if cand["mode"] is None:
+            raise RuntimeError("undecodable colorspace")
+        if cand["bpc"] != 8:
+            raise RuntimeError("%d bpc unsupported" % cand["bpc"])
+        parms_tok = _pdf_value(cand["d"], b"DecodeParms") or \
+            _pdf_value(cand["d"], b"DP")
+        parms = None
+        if parms_tok:
+            pref = _pdf_ref(parms_tok)
+            if pref is not None:
+                parms = objects.get(pref, (None, None, b""))[0]
+            elif parms_tok.startswith(b"<<"):
+                parms = parms_tok
+            elif parms_tok.startswith(b"["):
+                items = _pdf_array_items(parms_tok)
+                if items and items[0].startswith(b"<<"):
+                    parms = items[0]
+        img = _decode_flate(stream, cand["w"], cand["h"],
+                            cand["mode"], cand["palette"],
+                            parms, objects)
+        # /Decode [1 0 ...] inverts; honor the simple full case.
+        dtok = _pdf_value(cand["d"], b"Decode")
+        if dtok and dtok.startswith(b"[") and \
+                cand["mode"] in ("L", "RGB"):
+            nums = [float(t) for t in _pdf_array_items(dtok)
+                    if re.fullmatch(rb"[\d.]+", t)]
+            if nums and all(nums[i] == 1 and nums[i + 1] == 0
+                            for i in range(0, len(nums) - 1, 2)):
+                from PIL import ImageOps
+                img = ImageOps.invert(img)
+        return img
+    raise RuntimeError("filter %s unsupported"
+                       % ("+".join(filters) or "none"))
 
 
 def open_sectional_source(path, label):
     """Embedded raster from a visual-chart PDF -> ChartSource.
 
-    pypdf first (Julian's venv has it); stdlib scan if pypdf is
-    missing or fails.  Raises on total failure — the caller then
-    serves that page through the old PDF iframe and logs why.
+    Stdlib scan first (streaming, array colorspaces, no 75 MB
+    pypdf limits); pypdf as fallback.  Raises on total failure
+    — the caller then serves that page through the old PDF
+    iframe and logs why.
     """
     errors = []
-    for opener in (_pdf_image_via_pypdf, _pdf_image_stdlib):
+    for opener in (_pdf_image_stdlib, _pdf_image_via_pypdf):
         try:
             img, infos = opener(path)
             img = _to_rgb(img)
