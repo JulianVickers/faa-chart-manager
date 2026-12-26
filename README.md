@@ -154,6 +154,22 @@ home/airport Wi-Fi. No CDN or external assets: it works offline.
 Expired editions refuse to serve, same rule as the printed packet;
 `--allow-expired` serves watermarked for ground study.
 
+Enroute charts are GeoTIFFs (~24000×8000 px at 400 dpi) converted to
+a one-page PDF on first view. `--enroute-max-px` caps the long edge:
+the viewer defaults to **16000** (two-thirds native linear
+resolution — small print stays legible deep into zoom without the
+~576 MB raw decode a native 24000-px RGB image costs the browser
+per pinned chart); `0` means native, no cap, sharpest and heaviest.
+`kneeboard.py` packets default to 6000 instead, since a printed
+packet wants sane file size over zoom headroom. Either way the PDF
+page keeps the chart's true physical size, so a given zoom % means
+the same thing at every cap, and the conversion is encoded JPEG
+quality 95 with no chroma subsampling (the defaults smear thin
+colored linework). Each conversion prints one terminal line —
+source px → output px, cap, file size — so the flag's effect is
+confirmable at a glance; changing the flag needs a viewer restart,
+since conversions are cached per server process.
+
 ## Scheduling on a NAS
 
 **Synology:** Control Panel → Task Scheduler → Create → Scheduled

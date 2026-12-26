@@ -1125,11 +1125,17 @@ def main(argv=None):
                     help="bind address (default localhost; 0.0.0.0 = LAN, "
                          "no auth — trusted networks only)")
     ap.add_argument("--port", type=int, default=8766)
-    ap.add_argument("--enroute-max-px", type=int, default=6000)
+    ap.add_argument("--enroute-max-px", type=int, default=16000,
+                    help="cap enroute chart long edge in pixels "
+                         "(default 16000 for on-screen zoom; FAA "
+                         "native is ~24000; 0 = native, no cap — "
+                         "heaviest memory, sharpest small print)")
     ap.add_argument("--allow-expired", action="store_true",
                     help="serve expired editions watermarked (ground study)")
     ap.add_argument("--today", default=None, help="testing: YYYY-MM-DD")
     args = ap.parse_args(argv)
+    if args.enroute_max_px < 0:
+        ap.error("--enroute-max-px must be >= 0 (0 = native resolution)")
     if not (args.airports or args.chart or args.enroute or args.supplement):
         ap.error("give at least one airport ID or --chart/--enroute/"
                  "--supplement")

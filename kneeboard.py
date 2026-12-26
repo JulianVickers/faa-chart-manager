@@ -129,9 +129,15 @@ def find_enroute_pdf(target, edition_iso, chart, max_px=6000):
     The FAA ships digital enroute charts as ZIPs containing a
     GeoTIFF (.tif) — there is no official PDF edition.  Convert the
     TIF to a one-page PDF with Pillow, capping the long edge at
-    max_px (print-readable, packet stays a sane size).  A PDF member,
-    if the FAA ever adds one, is used as-is.
+    max_px pixels (0 = native resolution, no cap).  FAA enroute
+    GeoTIFFs are ~24000x8000 at 400 dpi, so the kneeboard packet
+    default (6000) is quarter linear resolution — print-readable
+    and packet-sized — while viewer.py defaults to 16000 for
+    on-screen zoom.  A PDF member, if the FAA ever adds one, is
+    used as-is.
     """
+    if max_px < 0:
+        raise ValueError("max_px must be >= 0 (0 = native resolution)")
     edition_dir = os.path.join(target, "enroute", edition_iso)
     wanted = chart.lower()
     for name in sorted(os.listdir(edition_dir)):
@@ -158,12 +164,38 @@ def find_enroute_pdf(target, edition_iso, chart, max_px=6000):
             Image.MAX_IMAGE_PIXELS = None  # charts are legitimately huge
             img = Image.open(io.BytesIO(raw))
             img.load()
+            src_size, src_mode = img.size, img.mode
+            # Source dpi from the TIFF tags (FAA enroute: 400) so the
+            # PDF page keeps the chart's true physical size whatever
+            # cap is chosen — see resolution= below.
+            dpi = img.info.get("dpi") or (400, 400)
+            src_dpi = float(dpi[0]) if dpi[0] else 400.0
             if img.mode not in ("RGB", "L"):
                 img = img.convert("RGB")
-            if max(img.size) > max_px:
+            if max_px and max(img.size) > max_px:
                 img.thumbnail((max_px, max_px), Image.LANCZOS)
             buf = io.BytesIO()
-            img.save(buf, "PDF", resolution=200.0)
+            # quality/subsampling: Pillow's PDF driver embeds JPEG
+            # (DCTDecode) and honors both.  The defaults (quality 75,
+            # 4:2:0 chroma subsampling) smear exactly what a chart is
+            # made of — thin colored linework and small text — so
+            # encode at quality 95 with 4:4:4 (subsampling=0).
+            # resolution: scale dpi with the cap so the page's
+            # physical size (and therefore what a given zoom % means
+            # on screen) is identical at every cap.  At a fixed dpi,
+            # doubling max_px doubles the page size, so the same
+            # zoom % shows the same pixelation, just bigger — the
+            # cap looks like it did nothing.
+            img.save(buf, "PDF", quality=95, subsampling=0,
+                     resolution=src_dpi * img.size[0] / src_size[0])
+            print("Enroute %s: GeoTIFF %dx%d (mode %s, %.0f dpi) -> "
+                  "PDF image %dx%d (max_px=%s, JPEG q95 4:4:4, "
+                  "%.1f MB)"
+                  % (chart, src_size[0], src_size[1], src_mode, src_dpi,
+                     img.size[0], img.size[1],
+                     max_px if max_px else "native",
+                     buf.tell() / 1e6),
+                  file=sys.stderr, flush=True)
             buf.seek(0)
             return buf
     sys.exit("Enroute chart %r not in edition %s (names look like "
@@ -219,9 +251,12 @@ def main(argv=None):
                          "EXPIRED on every page (ground study only)")
     ap.add_argument("--enroute-max-px", type=int, default=6000,
                     help="cap enroute chart long edge in pixels "
-                         "(default 6000)")
+                         "(default 6000, print-sized packet; FAA "
+                         "native is ~24000; 0 = native, no cap)")
     ap.add_argument("--today", default=None, help="testing: YYYY-MM-DD")
     args = ap.parse_args(argv)
+    if args.enroute_max_px < 0:
+        ap.error("--enroute-max-px must be >= 0 (0 = native resolution)")
     if not (args.airports or args.chart or args.enroute or args.supplement):
         ap.error("give at least one airport ID or --chart/--enroute/"
                  "--supplement")
