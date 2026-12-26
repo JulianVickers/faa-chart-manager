@@ -49,6 +49,11 @@ canvas — the browser's native PDF viewer proved unable to keep
 small print readable on a native 24000px enroute chart
 (GmI01-verified Dec 26, 2026), so charts are maps here, not
 documents.  View state (center+scale) persists per chart.
+Charts decode lazily on first uncached tile; generated tiles
+persist in ~/.cache/faa-chart-manager/tiles (--tile-cache-dir,
+"none" = memory-only), never in --target.  Dragging draws a
+coarse underlay, defers sharp-tile requests until settle, and
+prefetches a ring at idle.
 Airport plates/supplements stay in the keep-alive PDF pool:
 visited pages stay alive hidden, pinned for charts that fall
 back to PDF, LRU-capped otherwise.
@@ -64,7 +69,9 @@ ground study only.
 """
 
 import argparse
+import collections
 import datetime as dt
+import hashlib
 import io
 import json
 import math
@@ -72,6 +79,7 @@ import os
 import re
 import sys
 import threading
+import time
 import zipfile
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -118,31 +126,145 @@ TILE_PX = 512
 GEO_TAGS = (33550, 33922, 34264, 34735, 34736, 34737)
 
 
+# Disk tile cache: generated tiles persist across runs under
+# ~/.cache/faa-chart-manager/tiles/<chart-key>/ (never inside the
+# chart library — --target may be a read-only NAS mount).  The key
+# hashes kind+edition+label+source size/mtime+dims, so a new
+# edition or a replaced file gets a fresh directory; stale chart
+# directories beyond the newest few are pruned at startup.  If the
+# cache dir is unwritable the viewer logs once and runs
+# memory-only.  --tile-cache-dir overrides; "none" disables.
+TILE_CACHE_KEEP = 12          # chart directories kept on disk
+TILE_MEM_CACHE_BYTES = 64 * 1024 * 1024
+_tile_cache_warned = False
+
+
+def _tile_cache_root(args):
+    raw = getattr(args, "tile_cache_dir", None)
+    if raw is None:
+        raw = os.environ.get("FAA_TILE_CACHE") or os.path.join(
+            os.path.expanduser("~"), ".cache",
+            "faa-chart-manager", "tiles")
+    if str(raw).lower() == "none":
+        return None
+    return raw
+
+
+def _chart_cache_dir(root, kind, edition, label, src_path, w, h):
+    """Per-chart cache dir, or None if caching is unavailable."""
+    global _tile_cache_warned
+    if not root:
+        return None
+    try:
+        st = os.stat(src_path)
+        ident = "|".join([kind, str(edition), label, str(w), str(h),
+                          str(st.st_size), str(int(st.st_mtime))])
+    except OSError:
+        ident = "|".join([kind, str(edition), label, str(w), str(h)])
+    key = "%s-%s-%s" % (
+        re.sub(r"[^A-Za-z0-9_.-]+", "_", "%s-%s" % (kind, label)),
+        re.sub(r"[^A-Za-z0-9_.-]+", "_", str(edition)),
+        hashlib.sha1(ident.encode()).hexdigest()[:12])
+    path = os.path.join(root, key)
+    try:
+        os.makedirs(path, exist_ok=True)
+        os.utime(path, None)  # prune recency = last opened
+        probe = os.path.join(path, ".write-test")
+        with open(probe, "wb") as fh:
+            fh.write(b"ok")
+        os.remove(probe)
+    except OSError as e:
+        if not _tile_cache_warned:
+            _tile_cache_warned = True
+            print("Tile cache: %s unwritable (%s) — memory-only "
+                  "tile cache this run" % (root, e),
+                  file=sys.stderr, flush=True)
+        return None
+    # Prune stale chart dirs (old editions) beyond the newest few.
+    try:
+        dirs = [os.path.join(root, d) for d in os.listdir(root)]
+        dirs = [d for d in dirs if os.path.isdir(d)]
+        dirs.sort(key=lambda d: os.path.getmtime(d), reverse=True)
+        import shutil
+        for d in dirs[TILE_CACHE_KEEP:]:
+            if os.path.abspath(d) != os.path.abspath(path):
+                shutil.rmtree(d, ignore_errors=True)
+    except OSError:
+        pass
+    return path
+
+
 class ChartSource:
-    """One chart raster held server-side, served as pyramid tiles.
+    """One chart raster, served as pyramid tiles, opened lazily.
 
     Level d (0 = full resolution) is the source downsampled by
     2**d; a tile at level d covers a (512*2**d)px square of
-    source.  Tiles are cropped+resized on demand under a lock
-    (Pillow is not thread-safe on one image) and cached as JPEG
-    bytes.  Memory: the decoded source stays resident — a native
-    enroute chart is ~576 MB as RGB.  That is Julian's
-    max-res-first ruling; the log line at open states the cost.
+    source.  Construction is cheap: dimensions come from headers
+    (TIFF header / PDF image dict) and the full raster decodes on
+    first tile that misses both caches — so startup no longer
+    pays ~1.2 GB of decode for sectional+enroute, and a warm
+    disk tile cache may avoid decoding a chart at all in a
+    session that only revisits known territory.  Once decoded
+    the source stays resident (native enroute ~576 MB as RGB,
+    ~192 MB if the GeoTIFF is palette mode, kept as-is); that is
+    Julian's max-res-first ruling, logged at decode time.
+    Tiles: memory LRU (byte-bounded) -> disk cache -> generate
+    (crop + reduce + JPEG) under a lock, then populate both.
     """
 
-    def __init__(self, img, label):
-        self.img = img
+    def __init__(self, label, w, h, loader, cache_dir=None):
         self.label = label
-        self.w, self.h = img.size
+        self.w, self.h = w, h
+        self._loader = loader      # () -> PIL Image, full decode
+        self.img = None
+        self.cache_dir = cache_dir
         self.lock = threading.Lock()
-        self.tile_cache = {}
+        self.tile_cache = collections.OrderedDict()
+        self.tile_cache_bytes = 0
+        self.geo = {}
+        self.members = []
         # Coarsest level: whole chart fits in about one tile.
         self.max_level = max(0, math.ceil(
             math.log2(max(self.w, self.h) / TILE_PX)))
 
+    @property
+    def decoded(self):
+        return self.img is not None
+
+    def _ensure_img(self):
+        """Decode the raster once (caller holds self.lock)."""
+        if self.img is None:
+            t0 = time.time()
+            img = self._loader()
+            self.img = img
+            print("Chart %s: decoded %dx%d mode %s, ~%.0f MB "
+                  "resident, in %.1fs"
+                  % (self.label, self.w, self.h, img.mode,
+                     self.w * self.h * len(img.getbands()) / 1e6,
+                     time.time() - t0),
+                  file=sys.stderr, flush=True)
+        return self.img
+
     def level_dims(self, d):
         f = 2 ** d
         return (math.ceil(self.w / f), math.ceil(self.h / f))
+
+    def _disk_path(self, d, x, y):
+        if not self.cache_dir:
+            return None
+        return os.path.join(self.cache_dir, str(d),
+                            "%d_%d.jpg" % (x, y))
+
+    def _mem_put(self, key, data):
+        old = self.tile_cache.pop(key, None)
+        if old is not None:
+            self.tile_cache_bytes -= len(old)
+        self.tile_cache[key] = data
+        self.tile_cache_bytes += len(data)
+        while (self.tile_cache_bytes > TILE_MEM_CACHE_BYTES
+               and len(self.tile_cache) > 1):
+            _, evicted = self.tile_cache.popitem(last=False)
+            self.tile_cache_bytes -= len(evicted)
 
     def tile(self, d, x, y):
         """JPEG bytes for tile (d,x,y), or None if out of bounds."""
@@ -152,26 +274,59 @@ class ChartSource:
         if x < 0 or y < 0 or x * TILE_PX >= lw or y * TILE_PX >= lh:
             return None
         key = (d, x, y)
+        # Fast paths first, without the generation lock and —
+        # crucially — without decoding the raster: a warm disk
+        # cache serves revisits with zero chart decode.
+        hit = self.tile_cache.get(key)
+        if hit is not None:
+            self.tile_cache.move_to_end(key)
+            return hit
+        disk = self._disk_path(d, x, y)
+        if disk:
+            try:
+                with open(disk, "rb") as fh:
+                    data = fh.read()
+                if data:
+                    self._mem_put(key, data)
+                    return data
+            except OSError:
+                pass
         with self.lock:
             hit = self.tile_cache.get(key)
             if hit is not None:
+                self.tile_cache.move_to_end(key)
                 return hit
+            img = self._ensure_img()
             f = 2 ** d
             box = (x * TILE_PX * f, y * TILE_PX * f,
                    min(self.w, (x + 1) * TILE_PX * f),
                    min(self.h, (y + 1) * TILE_PX * f))
-            crop = self.img.crop(box)
+            crop = img.crop(box)
+            if crop.mode not in ("RGB", "L"):
+                # Palette/CMYK/etc: convert the tile-sized crop,
+                # never the whole chart (palette source stays
+                # 1 byte/px resident).  Convert before reducing:
+                # averaging palette indices would invent colors.
+                crop = crop.convert("RGB")
             if f > 1:
-                crop = crop.resize(
-                    (math.ceil((box[2] - box[0]) / f),
-                     math.ceil((box[3] - box[1]) / f)),
-                    _pil().Image.LANCZOS)
+                # reduce() is exact box averaging in C — far
+                # faster than LANCZOS resize on a huge crop, and
+                # the right filter for power-of-two levels.
+                crop = crop.reduce(f)
             buf = io.BytesIO()
             crop.save(buf, "JPEG", quality=90, subsampling=0)
             data = buf.getvalue()
-            if len(self.tile_cache) > 1024:
-                self.tile_cache.clear()
-            self.tile_cache[key] = data
+            self._mem_put(key, data)
+            if disk:
+                try:
+                    os.makedirs(os.path.dirname(disk),
+                                exist_ok=True)
+                    tmp = disk + ".tmp-%d" % os.getpid()
+                    with open(tmp, "wb") as fh:
+                        fh.write(data)
+                    os.replace(tmp, disk)
+                except OSError:
+                    pass  # cache is an optimization, never fatal
             return data
 
 
@@ -186,14 +341,22 @@ def _pil():
 
 
 def _to_rgb(img):
+    """Load; keep RGB/L/palette as-is (palette = 1 byte/px
+    resident, tiles convert per-crop), convert anything else."""
     img.load()
-    if img.mode not in ("RGB", "L"):
+    if img.mode not in ("RGB", "L", "P"):
         img = img.convert("RGB")
     return img
 
 
-def open_enroute_source(target, edition_iso, chart):
-    """GeoTIFF inside the enroute ZIP -> ChartSource (+ geo info)."""
+def open_enroute_source(target, edition_iso, chart,
+                        cache_root=None):
+    """GeoTIFF inside the enroute ZIP -> lazy ChartSource.
+
+    Probe only: TIFF header for dims/mode/geo tags, no pixel
+    decode.  The loader reopens the ZIP and decodes on first
+    cache-missing tile.
+    """
     edition_dir = os.path.join(target, "enroute", edition_iso)
     wanted = chart.lower()
     for name in sorted(os.listdir(edition_dir)):
@@ -201,33 +364,47 @@ def open_enroute_source(target, edition_iso, chart):
             continue
         if not name.lower().endswith(".zip"):
             continue
-        with zipfile.ZipFile(os.path.join(edition_dir, name)) as z:
+        zip_path = os.path.join(edition_dir, name)
+        with zipfile.ZipFile(zip_path) as z:
             members = z.namelist()
             tifs = [n for n in members
                     if n.lower().endswith((".tif", ".tiff"))]
             if not tifs:
                 raise RuntimeError(
-                    "%s contains no TIF (contents: %s)" % (name, members))
-            raw = z.read(tifs[0])
-        img = _pil().Image.open(io.BytesIO(raw))
-        geo = {}
-        try:
-            tags = img.tag_v2
-            for t in GEO_TAGS:
-                if t in tags:
-                    v = tags[t]
-                    geo[str(t)] = (list(v) if isinstance(v, tuple)
-                                   else v)
-        except Exception:
-            pass
-        img = _to_rgb(img)
-        src = ChartSource(img, chart)
-        print("Chart %s: GeoTIFF %dx%d mode %s, ~%.0f MB decoded, "
-              "tiles to level %d; ZIP members %s; geo tags %s"
-              % (chart, src.w, src.h, img.mode,
-                 src.w * src.h * len(img.getbands()) / 1e6,
-                 src.max_level, members,
-                 sorted(geo) or "none"),
+                    "%s contains no TIF (contents: %s)"
+                    % (name, members))
+            member = tifs[0]
+            with z.open(member) as fh:
+                img = _pil().Image.open(fh)
+                w, h, mode = img.size[0], img.size[1], img.mode
+                geo = {}
+                try:
+                    tags = img.tag_v2
+                    for t in GEO_TAGS:
+                        if t in tags:
+                            v = tags[t]
+                            geo[str(t)] = (list(v)
+                                           if isinstance(v, tuple)
+                                           else v)
+                except Exception:
+                    pass
+
+        def loader(zip_path=zip_path, member=member):
+            with zipfile.ZipFile(zip_path) as z:
+                raw = z.read(member)
+            return _to_rgb(_pil().Image.open(io.BytesIO(raw)))
+
+        cache_dir = _chart_cache_dir(
+            cache_root, "enroute", edition_iso, chart,
+            zip_path, w, h)
+        src = ChartSource(chart, w, h, loader, cache_dir)
+        bands = 1 if mode in ("P", "L") else 3
+        print("Chart %s: GeoTIFF %dx%d mode %s (lazy; ~%.0f MB "
+              "when decoded), tiles to level %d; ZIP members %s; "
+              "geo tags %s; tile cache %s"
+              % (chart, w, h, mode, w * h * bands / 1e6,
+                 src.max_level, members, sorted(geo) or "none",
+                 cache_dir or "memory-only"),
               file=sys.stderr, flush=True)
         src.geo = geo
         src.members = members
@@ -951,33 +1128,108 @@ def _decode_candidate(cand, objects):
                        % ("+".join(filters) or "none"))
 
 
-def open_sectional_source(path, label):
-    """Embedded raster from a visual-chart PDF -> ChartSource.
+def _pdf_probe(path):
+    """Cheap sectional probe: scan image dicts, no stream decode.
 
-    Stdlib scan first (streaming, array colorspaces, no 75 MB
-    pypdf limits); pypdf as fallback.  Raises on total failure
-    — the caller then serves that page through the old PDF
-    iframe and logs why.
+    Returns (w, h, infos) for the candidate the decoder would
+    choose (same ranking: non-mask, area, components, stream
+    size), validating filter/colorspace/bpc are decodable so a
+    doomed chart still falls back to PDF at startup rather than
+    failing on first tile.  Raises if nothing qualifies.
     """
-    errors = []
-    for opener in (_pdf_image_stdlib, _pdf_image_via_pypdf):
-        try:
-            img, infos = opener(path)
-            img = _to_rgb(img)
-            src = ChartSource(img, label)
-            print("Chart %s: sectional raster %dx%d mode %s via %s, "
-                  "~%.0f MB decoded, tiles to level %d; images: %s"
-                  % (label, src.w, src.h, img.mode, opener.__name__,
-                     src.w * src.h * len(img.getbands()) / 1e6,
-                     src.max_level, "; ".join(infos)),
-                  file=sys.stderr, flush=True)
-            src.geo = {}
-            src.members = infos
-            return src
-        except Exception as e:
-            errors.append("%s: %s" % (opener.__name__, e))
-    raise RuntimeError("; ".join(errors))
+    import mmap
+    with open(path, "rb") as fh:
+        mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
+        objects = _pdf_objects(mm)
+        smask_refs = set()
+        for num, (d, stream, _body) in objects.items():
+            if d and stream is not None and \
+                    _pdf_value(d, b"Subtype") == b"/Image":
+                ref = _pdf_ref(_pdf_value(d, b"SMask"))
+                if ref is not None:
+                    smask_refs.add(ref)
+        cands, infos = [], []
+        for num, (d, stream, _body) in sorted(objects.items()):
+            if not d or stream is None:
+                continue
+            if _pdf_value(d, b"Subtype") != b"/Image":
+                continue
+            w = _pdf_num(d, b"Width", objects)
+            h = _pdf_num(d, b"Height", objects)
+            if not w or not h:
+                continue
+            ftok = _pdf_value(d, b"Filter")
+            if ftok and ftok.startswith(b"["):
+                filters = [t[1:].decode("latin1")
+                           for t in _pdf_array_items(ftok)]
+            elif ftok and ftok.startswith(b"/"):
+                filters = [ftok[1:].decode("latin1")]
+            else:
+                filters = []
+            mode, _pal, csdesc, comp = _colorspace(
+                _pdf_value(d, b"ColorSpace"), objects)
+            bpc = _pdf_num(d, b"BitsPerComponent", objects) or 8
+            is_mask = num in smask_refs or \
+                _pdf_value(d, b"ImageMask") == b"true"
+            ok = (filters in (["FlateDecode"], ["Fl"],
+                              ["DCTDecode"], ["DCT"],
+                              ["JPXDecode"])
+                  and mode is not None and bpc == 8)
+            infos.append("obj%d %dx%d %s cs=%s %dbpc len=%d%s%s"
+                         % (num, w, h, "+".join(filters) or "none",
+                            csdesc, bpc, len(stream),
+                            " [is-mask]" if is_mask else "",
+                            "" if ok else " [undecodable]"))
+            if ok:
+                cands.append((not is_mask, w * h, comp,
+                              len(stream), w, h))
+        # mmap left to GC: object stream slices are memoryviews
+        # into it; explicit close raises with exported pointers.
+    if not cands:
+        raise RuntimeError("no decodable image XObject (%s)"
+                           % "; ".join(infos))
+    cands.sort(reverse=True)
+    return cands[0][4], cands[0][5], infos
 
+
+def open_sectional_source(path, label, edition_iso="",
+                          cache_root=None):
+    """Embedded raster from a visual-chart PDF -> lazy source.
+
+    Probe scans image dicts only (dims for the packet, no
+    decode); the loader runs the stdlib extraction (pypdf
+    fallback) on first cache-missing tile.  Probe failure
+    raises here — caller serves the PDF iframe and logs why.
+    """
+    w, h, infos = _pdf_probe(path)
+
+    def loader(path=path, label=label):
+        errors = []
+        for opener in (_pdf_image_stdlib, _pdf_image_via_pypdf):
+            try:
+                img, dinfos = opener(path)
+                print("Chart %s: sectional raster via %s; "
+                      "images: %s"
+                      % (label, opener.__name__,
+                         "; ".join(dinfos)),
+                      file=sys.stderr, flush=True)
+                return _to_rgb(img)
+            except Exception as e:
+                errors.append("%s: %s" % (opener.__name__, e))
+        raise RuntimeError("; ".join(errors))
+
+    cache_dir = _chart_cache_dir(cache_root, "sectional",
+                                 edition_iso, label, path, w, h)
+    src = ChartSource(label, w, h, loader, cache_dir)
+    print("Chart %s: sectional raster %dx%d (lazy; ~%.0f MB "
+          "when decoded), tiles to level %d; images: %s; "
+          "tile cache %s"
+          % (label, w, h, w * h * 3 / 1e6, src.max_level,
+             "; ".join(infos), cache_dir or "memory-only"),
+          file=sys.stderr, flush=True)
+    src.geo = {}
+    src.members = infos
+    return src
 
 
 def build_packet(args):
@@ -1067,11 +1319,12 @@ def build_packet(args):
                           for p in pages],
             })
 
-    # Tiled rendering for sectional/enroute: open the source
-    # raster now so the packet can carry dimensions and the
-    # client can do view math before the first tile.  Failure
-    # (no Pillow, undecodable sectional image) falls back to the
-    # PDF iframe for that page — logged, never silent.
+    # Tiled rendering for sectional/enroute: probe headers now
+    # (dims for the packet/client view math), decode lazily on
+    # first cache-missing tile.  Probe failure (no Pillow,
+    # undecodable sectional image) falls back to the PDF iframe
+    # for that page — logged, never silent.
+    cache_root = _tile_cache_root(args)
     for sec in sections:
         for item in sec["items"]:
             if item.get("pkind") not in ("sectional", "enroute"):
@@ -1079,10 +1332,12 @@ def build_packet(args):
             try:
                 if item["pkind"] == "enroute":
                     item["source"] = open_enroute_source(
-                        args.target, item["edition"], item["chart"])
+                        args.target, item["edition"], item["chart"],
+                        cache_root)
                 else:
                     item["source"] = open_sectional_source(
-                        item["src"], item["label"])
+                        item["src"], item["label"],
+                        editions["visual"][0], cache_root)
             except Exception as e:
                 print("Chart %s: tiled rendering unavailable (%s) — "
                       "serving PDF page instead"
@@ -1940,6 +2195,30 @@ function screenDeltaToLocal(dx,dy,deg){
     default:  return {dx, dy};
   }
 }
+function chartUnderlayTiles(w,h){
+  // Coarsest pyramid level: whole chart in ~1-4 tiles.  Drawn
+  // scaled beneath the sharp level so dragging never shows
+  // blank paper while sharp tiles generate/stream.
+  const d=chartMaxLevel(w,h), S=TILE_PX*Math.pow(2,d), tiles=[];
+  for(let y=0;y*S<h;y++) for(let x=0;x*S<w;x++) tiles.push({d,x,y});
+  return tiles;
+}
+function chartPrefetchTiles(view,W,H,w,h,dpr){
+  // One-tile ring around the visible set, same level: the
+  // territory a short drag/zoom reaches next.
+  const vis=chartVisibleTiles(view,W,H,w,h,dpr);
+  if(!vis.length) return [];
+  const d=vis[0].d, S=TILE_PX*Math.pow(2,d);
+  const have=new Set(vis.map(t=>t.x+','+t.y));
+  const xs=vis.map(t=>t.x), ys=vis.map(t=>t.y);
+  const out=[];
+  for(let y=Math.min(...ys)-1;y<=Math.max(...ys)+1;y++)
+    for(let x=Math.min(...xs)-1;x<=Math.max(...xs)+1;x++){
+      if(x<0||y<0||x*S>=w||y*S>=h) continue;
+      if(!have.has(x+','+y)) out.push({d,x,y});
+    }
+  return out;
+}
 function localPointFromScreen(px,py,W,H,deg){
   // Pointer position relative to stage center -> surface-local px
   // coordinates (surface is W x H local, swapped on screen at
@@ -1950,16 +2229,33 @@ function localPointFromScreen(px,py,W,H,deg){
 }
 /*/CHARTMATH*/
 
-// Tile image cache: url -> {img, loaded}.  Bounded FIFO; tiles the
-// browser has are also HTTP-cached immutable, so a re-request is
-// cheap even after eviction here.
+// Tile image cache: url -> {img, loaded, failed}.  Bounded FIFO;
+// tiles the browser has are also HTTP-cached immutable, so a
+// re-request is cheap even after eviction here.  decode() moves
+// JPEG decode off the draw path: a tile only becomes drawable
+// once decoded, so drawImage never stalls on a fresh tile.
 const tileCache=new Map();
+function tileUrl(server,d,x,y){
+  return '/tile/'+server+'/'+d+'/'+x+'/'+y+'.jpg';
+}
+function tilePeek(server,d,x,y){
+  return tileCache.get(tileUrl(server,d,x,y))||null;
+}
 function tileImage(server,d,x,y,onload){
-  const url='/tile/'+server+'/'+d+'/'+x+'/'+y+'.jpg';
+  const url=tileUrl(server,d,x,y);
   let e=tileCache.get(url);
   if(!e){
-    e={img:new Image(), loaded:false};
-    e.img.onload=()=>{ e.loaded=true; onload(); };
+    e={img:new Image(), loaded:false, failed:false};
+    const done=ok=>{
+      if(e.loaded||e.failed) return;
+      e.loaded=ok; e.failed=!ok; onload();
+    };
+    e.img.onload=()=>{
+      if(e.img.decode) e.img.decode().then(()=>done(true),
+                                           ()=>done(true));
+      else done(true);
+    };
+    e.img.onerror=()=>done(false);
     e.img.src=url;
     tileCache.set(url,e);
     if(tileCache.size>384){
@@ -1969,6 +2265,39 @@ function tileImage(server,d,x,y,onload){
     }
   }
   return e;
+}
+let prefetchTimer=null;
+function schedulePrefetch(entry){
+  // Idle-time ring prefetch: warm the tiles around the viewport
+  // so the next short drag lands on loaded tiles.  Deferred
+  // while interacting; one timer, latest entry wins.
+  clearTimeout(prefetchTimer);
+  const run=()=>{
+    if(entry.interacting) return;
+    const f=entry.f, surf=entry.surf;
+    if(!surf||!surf.clientWidth) return;
+    const view=chartViewFor(f,surf.clientWidth,surf.clientHeight);
+    for(const t of chartPrefetchTiles(
+        view,surf.clientWidth,surf.clientHeight,f.w,f.h,
+        window.devicePixelRatio||1))
+      tileImage(f.server,t.d,t.x,t.y,()=>{});
+  };
+  prefetchTimer=setTimeout(()=>{
+    if(window.requestIdleCallback)
+      requestIdleCallback(run,{timeout:800});
+    else run();
+  },250);
+}
+function scheduleDraw(entry){
+  // Coalesce redraws to animation frames: pointermove can fire
+  // far faster than the canvas can paint.
+  if(entry.drawQueued) return;
+  entry.drawQueued=true;
+  requestAnimationFrame(()=>{
+    entry.drawQueued=false;
+    if(flat[cur] && flat[cur].server===entry.f.server)
+      drawChart(entry);
+  });
 }
 function chartViewFor(f,W,H){
   let v=chartViews[f.server];
@@ -1994,24 +2323,52 @@ function drawChart(entry){
   const ctx=entry.canvas.getContext('2d');
   ctx.setTransform(dpr,0,0,dpr,0,0);
   ctx.fillStyle='#05070a'; ctx.fillRect(0,0,W,H);
-  // Chart paper bounds (placeholder while tiles stream in).
   const bx=(0-view.cx)*view.scale+W/2, by=(0-view.cy)*view.scale+H/2;
   ctx.fillStyle='#e9e4d8';
   ctx.fillRect(bx,by,f.w*view.scale,f.h*view.scale);
   ctx.imageSmoothingEnabled=true;
-  for(const t of chartVisibleTiles(view,W,H,f.w,f.h,dpr)){
+  const redraw=()=>{
+    if(pool.get(f.server)===entry &&
+       flat[cur] && flat[cur].server===f.server)
+      scheduleDraw(entry);
+  };
+  const drawTile=(t,e)=>{
     const S=TILE_PX*Math.pow(2,t.d);
     const sx=t.x*S, sy=t.y*S;
     const sw=Math.min(S,f.w-sx), sh=Math.min(S,f.h-sy);
-    const dx=(sx-view.cx)*view.scale+W/2;
-    const dy=(sy-view.cy)*view.scale+H/2;
-    const e=tileImage(f.server,t.d,t.x,t.y,()=>{
-      if(pool.get(f.server)===entry &&
-         flat[cur] && flat[cur].server===f.server) drawChart(entry);
-    });
-    if(e.loaded)
-      ctx.drawImage(e.img,dx,dy,sw*view.scale,sh*view.scale);
+    ctx.drawImage(e.img,(sx-view.cx)*view.scale+W/2,
+                  (sy-view.cy)*view.scale+H/2,
+                  sw*view.scale,sh*view.scale);
+  };
+  // 1) Coarse underlay, always: whole chart in a few tiles,
+  //    scaled up beneath the sharp level.  Movement is
+  //    continuous even into never-visited territory; sharp
+  //    tiles replace it region by region as they land.
+  let anyLoaded=false;
+  for(const t of chartUnderlayTiles(f.w,f.h)){
+    const e=tileImage(f.server,t.d,t.x,t.y,redraw);
+    if(e.loaded){ drawTile(t,e); anyLoaded=true; }
   }
+  // 2) Sharp viewport tiles.  While dragging/zooming, draw only
+  //    tiles already loaded and defer new requests until settle
+  //    (~120ms after release/last wheel tick): generation and
+  //    decode never fight the gesture; it sharpens on release.
+  const sharp=chartVisibleTiles(view,W,H,f.w,f.h,dpr);
+  const underlayLevel=chartMaxLevel(f.w,f.h);
+  for(const t of sharp){
+    if(t.d>=underlayLevel) continue;  // already drawn above
+    let e=tilePeek(f.server,t.d,t.x,t.y);
+    if(!e && !entry.interacting)
+      e=tileImage(f.server,t.d,t.x,t.y,redraw);
+    if(e && e.loaded){ drawTile(t,e); anyLoaded=true; }
+  }
+  if(!anyLoaded){
+    ctx.fillStyle='#3a4a66';
+    ctx.font='600 20px system-ui,sans-serif';
+    ctx.textAlign='center';
+    ctx.fillText('Loading chart\u2026',W/2,H/2);
+  }
+  if(!entry.interacting) schedulePrefetch(entry);
   // Overlay layer: cleared each draw; bearing/distance lines and
   // labels will draw here in source-pixel coordinates using the
   // same transform (origin at chart 0,0, unit = source px).
@@ -2036,6 +2393,8 @@ function attachChartGestures(entry){
       stage.width,stage.height,rotations[f.server]||0);
   };
   surf.addEventListener('pointerdown',e=>{
+    entry.interacting=true;
+    clearTimeout(entry.settleTimer);
     surf.setPointerCapture(e.pointerId);
     pointers.set(e.pointerId,{x:e.clientX,y:e.clientY});
     if(pointers.size===2){
@@ -2070,11 +2429,18 @@ function attachChartGestures(entry){
       view.cx-=d.dx/view.scale; view.cy-=d.dy/view.scale;
       chartClampView(view,W,H,f.w,f.h);
     }
-    drawChart(entry); persist();
+    scheduleDraw(entry); persist();
   });
   const up=e=>{
     pointers.delete(e.pointerId);
     if(pointers.size<2) pinch=null;
+    if(pointers.size===0){
+      // Settle: now fetch the sharp tiles for where we landed.
+      clearTimeout(entry.settleTimer);
+      entry.settleTimer=setTimeout(()=>{
+        entry.interacting=false; drawChart(entry);
+      },120);
+    }
     saveOrder();
   };
   surf.addEventListener('pointerup',up);
@@ -2086,7 +2452,12 @@ function attachChartGestures(entry){
     const lp=localPt(e);
     chartZoomAt(view,lp.x,lp.y,W,H,f.w,f.h,
                 Math.exp(-e.deltaY*0.0015));
-    drawChart(entry); persist();
+    entry.interacting=true;
+    clearTimeout(entry.settleTimer);
+    entry.settleTimer=setTimeout(()=>{
+      entry.interacting=false; drawChart(entry);
+    },120);
+    scheduleDraw(entry); persist();
   },{passive:false});
   surf.addEventListener('dblclick',e=>{
     e.preventDefault();
@@ -2372,6 +2743,11 @@ def main(argv=None):
                          "(default 0 = native, no cap, FAA ~24000 — "
                          "sharpest small print, heaviest memory; "
                          "pass a cap if RAM complains)")
+    ap.add_argument("--tile-cache-dir", default=None,
+                    help="disk cache for generated chart tiles "
+                         "(default ~/.cache/faa-chart-manager/"
+                         "tiles, or $FAA_TILE_CACHE; 'none' = "
+                         "memory-only). Never writes to --target.")
     ap.add_argument("--allow-expired", action="store_true",
                     help="serve expired editions watermarked (ground study)")
     ap.add_argument("--today", default=None, help="testing: YYYY-MM-DD")

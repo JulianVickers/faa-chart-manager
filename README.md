@@ -180,10 +180,28 @@ raster cannot be extracted, that page falls back to the PDF iframe
 and the terminal says why. Airport plates and supplements remain
 documents in the keep-alive PDF pool.
 
-Memory, honestly: the decoded source stays resident server-side —
-~576 MB for a native enroute chart, similar order for a sectional.
-That is the max-res-first ruling; the terminal log line at startup
-states each chart's dimensions and decoded size. The canvas carries
+Performance (Dec 26, 2026 pass, after Julian reported huge RAM,
+long load, drag jumpiness): charts open **lazily** — startup reads
+headers only (TIFF header / PDF image dicts) for dimensions, and
+the raster decodes on the first tile that misses cache, with the
+decode time and resident size logged then. Generated tiles persist
+in a **disk cache** at `~/.cache/faa-chart-manager/tiles/`
+(`--tile-cache-dir` to move it, `none` for memory-only; never
+written into `--target`, which may be a read-only NAS mount),
+keyed by kind+edition+source fingerprint, newest 12 chart
+directories kept — a second run serves known territory from disk
+without decoding the chart at all. Dragging draws a coarse
+whole-chart **underlay** beneath the sharp tiles, defers new tile
+requests until the gesture settles (~120 ms), prefetches a
+one-tile ring at idle, and coalesces redraws to animation frames,
+so movement stays continuous and sharpens on release.
+
+Memory, honestly: once decoded, the source stays resident
+server-side — ~576 MB for a native RGB enroute chart (~192 MB if
+the GeoTIFF is palette mode, kept as-is), ~666 MB for the Atlanta
+sectional. That is the max-res-first ruling; lazy open means you
+only pay it for charts you actually view, and only on first
+uncached tile. The canvas carries
 an overlay layer in source-pixel coordinates — that is where
 bearing/distance measurement will hook in, once georeferencing
 (GeoTIFF tags / world file, logged at startup when present) is
