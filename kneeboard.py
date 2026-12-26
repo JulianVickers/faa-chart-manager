@@ -123,17 +123,18 @@ def find_visual(target, edition_iso, chart):
              "Atlanta, Charlotte_TAC, Miami_TAC)." % (chart, edition_iso))
 
 
-def find_enroute_pdf(target, edition_iso, chart, max_px=6000):
+def find_enroute_pdf(target, edition_iso, chart, max_px=0):
     """Enroute chart as a PDF buffer.
 
     The FAA ships digital enroute charts as ZIPs containing a
     GeoTIFF (.tif) — there is no official PDF edition.  Convert the
     TIF to a one-page PDF with Pillow, capping the long edge at
     max_px pixels (0 = native resolution, no cap).  FAA enroute
-    GeoTIFFs are ~24000x8000 at 400 dpi, so the kneeboard packet
-    default (6000) is quarter linear resolution — print-readable
-    and packet-sized — while viewer.py defaults to 16000 for
-    on-screen zoom.  A PDF member, if the FAA ever adds one, is
+    GeoTIFFs are ~24000x8000 at 400 dpi.  Default is native
+    resolution (max_px=0) everywhere — Julian's Dec 26, 2026
+    ruling while developing: max res first, tackle RAM after we
+    have a viewable set of charts.  Pass a cap (e.g. 6000) for a
+    print-sized packet.  A PDF member, if the FAA ever adds one, is
     used as-is.
     """
     if max_px < 0:
@@ -249,10 +250,10 @@ def main(argv=None):
     ap.add_argument("--allow-expired", action="store_true",
                     help="build anyway from expired editions, watermarked "
                          "EXPIRED on every page (ground study only)")
-    ap.add_argument("--enroute-max-px", type=int, default=6000,
+    ap.add_argument("--enroute-max-px", type=int, default=0,
                     help="cap enroute chart long edge in pixels "
-                         "(default 6000, print-sized packet; FAA "
-                         "native is ~24000; 0 = native, no cap)")
+                         "(default 0 = native, no cap, FAA ~24000; "
+                         "pass e.g. 6000 for a print-sized packet)")
     ap.add_argument("--today", default=None, help="testing: YYYY-MM-DD")
     args = ap.parse_args(argv)
     if args.enroute_max_px < 0:

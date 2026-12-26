@@ -1125,11 +1125,11 @@ def main(argv=None):
                     help="bind address (default localhost; 0.0.0.0 = LAN, "
                          "no auth — trusted networks only)")
     ap.add_argument("--port", type=int, default=8766)
-    ap.add_argument("--enroute-max-px", type=int, default=16000,
+    ap.add_argument("--enroute-max-px", type=int, default=0,
                     help="cap enroute chart long edge in pixels "
-                         "(default 16000 for on-screen zoom; FAA "
-                         "native is ~24000; 0 = native, no cap — "
-                         "heaviest memory, sharpest small print)")
+                         "(default 0 = native, no cap, FAA ~24000 — "
+                         "sharpest small print, heaviest memory; "
+                         "pass a cap if RAM complains)")
     ap.add_argument("--allow-expired", action="store_true",
                     help="serve expired editions watermarked (ground study)")
     ap.add_argument("--today", default=None, help="testing: YYYY-MM-DD")

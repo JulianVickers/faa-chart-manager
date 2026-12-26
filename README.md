@@ -155,13 +155,12 @@ Expired editions refuse to serve, same rule as the printed packet;
 `--allow-expired` serves watermarked for ground study.
 
 Enroute charts are GeoTIFFs (~24000×8000 px at 400 dpi) converted to
-a one-page PDF on first view. `--enroute-max-px` caps the long edge:
-the viewer defaults to **16000** (two-thirds native linear
-resolution — small print stays legible deep into zoom without the
-~576 MB raw decode a native 24000-px RGB image costs the browser
-per pinned chart); `0` means native, no cap, sharpest and heaviest.
-`kneeboard.py` packets default to 6000 instead, since a printed
-packet wants sane file size over zoom headroom. Either way the PDF
+a one-page PDF on first view. Everything defaults to **native
+resolution, no cap** (`--enroute-max-px 0`) — max res first while
+developing, RAM budget after; a native chart is a ~576 MB raw RGB
+decode in the browser per pinned chart, so pass a cap (e.g.
+`--enroute-max-px 16000`, or 6000 for a print-sized packet) if
+memory complains. Either way the PDF
 page keeps the chart's true physical size, so a given zoom % means
 the same thing at every cap, and the conversion is encoded JPEG
 quality 95 with no chroma subsampling (the defaults smear thin
